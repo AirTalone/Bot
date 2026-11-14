@@ -227,19 +227,27 @@ class Database:
         return [_row_to_order(r) for r in rows]
 
     async def list_client_orders(
-        self, client_tg_id: int, *, limit: int = 10
+        self, client_tg_id: int, *, limit: int = 10, offset: int = 0
     ) -> list[Order]:
         cursor = await self.conn.execute(
             """
             SELECT * FROM orders
             WHERE client_tg_id = ?
             ORDER BY id DESC
-            LIMIT ?
+            LIMIT ? OFFSET ?
             """,
-            (client_tg_id, limit),
+            (client_tg_id, limit, offset),
         )
         rows = await cursor.fetchall()
         return [_row_to_order(r) for r in rows]
+
+    async def count_client_orders(self, client_tg_id: int) -> int:
+        cursor = await self.conn.execute(
+            "SELECT COUNT(*) FROM orders WHERE client_tg_id = ?",
+            (client_tg_id,),
+        )
+        row = await cursor.fetchone()
+        return int(row[0]) if row else 0
 
     async def active_client_order(self, client_tg_id: int) -> Order | None:
         from exchange.statuses import CLIENT_VISIBLE_ACTIVE

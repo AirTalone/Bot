@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
+from exchange.client_card import fmt_rub, status_icon
 from exchange.models import Order
 from exchange.statuses import OrderStatus
 
@@ -72,7 +73,38 @@ def client_skip_address_kb() -> InlineKeyboardMarkup:
     )
 
 
-def client_order_kb(order: Order) -> InlineKeyboardMarkup:
+def client_orders_list_kb(
+    orders: list[Order], *, page: int, pages: int
+) -> InlineKeyboardMarkup:
+    """«Мои заявки»: по кнопке на заявку + листание страниц."""
+    rows: list[list[InlineKeyboardButton]] = [
+        [
+            InlineKeyboardButton(
+                text=f"{status_icon(o)} {o.public_id} · {fmt_rub(o.amount_rub)} ₽",
+                callback_data=f"client:open:{o.id}:{page}",
+            )
+        ]
+        for o in orders
+    ]
+    if pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(
+                InlineKeyboardButton(text="◀️", callback_data=f"client:orders:{page - 1}")
+            )
+        nav.append(
+            InlineKeyboardButton(text=f"{page + 1} / {pages}", callback_data="client:noop")
+        )
+        if page < pages - 1:
+            nav.append(
+                InlineKeyboardButton(text="▶️", callback_data=f"client:orders:{page + 1}")
+            )
+        rows.append(nav)
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def client_order_kb(order: Order, *, back_page: int | None = None) -> InlineKeyboardMarkup:
+    """Кнопки карточки клиента. back_page — открыта из «Мои заявки» (кнопка «К списку»)."""
     rows: list[list[InlineKeyboardButton]] = []
     if order.status == OrderStatus.AWAITING_PAYMENT:
         rows.append(
@@ -141,6 +173,15 @@ def client_order_kb(order: Order) -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="Обновить статус",
                     callback_data=f"client:status:{order.id}",
+                )
+            ]
+        )
+    if back_page is not None:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="« К списку",
+                    callback_data=f"client:orders:{back_page}",
                 )
             ]
         )

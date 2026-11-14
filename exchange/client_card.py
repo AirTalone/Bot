@@ -229,6 +229,27 @@ def _card_steps(order: Order) -> str:
     return "\n\n".join(parts)
 
 
+def status_icon(order: Order) -> str:
+    return STATUS_VIEW.get(order.status, ("•", ""))[0]
+
+
+def client_orders_list(orders: list[Order], *, page: int, pages: int, total: int) -> str:
+    """«Мои заявки»: короткий список одним сообщением (страница page из pages, с 0)."""
+    lines = [f"📋 <b>Ваши заявки</b> · всего {total}"]
+    for order in orders:
+        icon, title = STATUS_VIEW.get(order.status, ("•", order.status_label))
+        date = order.created_at.astimezone(MOSCOW_TZ).strftime("%d.%m")
+        lines.append(
+            f"{icon} <b>{escape(order.public_id)}</b> · {date}\n"
+            f"{fmt_rub(order.amount_rub)} ₽ → {fmt_usdt(order.amount_usdt)} USDT · {title}"
+        )
+    footer = "Нажмите на заявку, чтобы открыть её."
+    if pages > 1:
+        footer = f"Страница {page + 1} из {pages}. " + footer
+    lines.append(f"<i>{footer}</i>")
+    return "\n\n".join(lines)
+
+
 def client_card(order: Order, *, style: str | None = None) -> str:
     """Текст заявки для клиента (HTML)."""
     style = style or CLIENT_CARD_STYLE

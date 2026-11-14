@@ -6,9 +6,9 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from exchange.client_card import client_card, fmt_rub, fmt_usdt
+from exchange.client_card import client_card, client_orders_list, fmt_rub, fmt_usdt
 from exchange.config import Settings
 from exchange.staff_card import staff_card
 from exchange.db import Database
@@ -19,6 +19,7 @@ from exchange.keyboards import (
     client_back_kb,
     client_main_kb,
     client_order_kb,
+    client_orders_list_kb,
     client_skip_address_kb,
 )
 from exchange.rates import RateService
@@ -285,21 +286,95 @@ async def _notify_staff_new_order(bot: Bot, settings: Settings, order) -> None:
             logger.exception("Failed to notify staff %s", tg_id)
 
 
+ORDERS_PAGE_SIZE = 5
+
+
+async def _orders_page(
+    db: Database, client_tg_id: int, page: int
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Текст и кнопки страницы «Мои заявки» (page с 0, выходит за край — прижимаем)."""
+    total = await db.count_client_orders(client_tg_id)
+    if total == 0:
+        return "Заявок пока нет. Нажмите «Обменять RUB → USDT».", None
+    pages = (total + ORDERS_PAGE_SIZE - 1) // ORDERS_PAGE_SIZE
+    page = max(0, min(page, pages - 1))
+    items = await db.list_client_orders(
+        client_tg_id, limit=ORDERS_PAGE_SIZE, offset=page * ORDERS_PAGE_SIZE
+    )
+    return (
+        client_orders_list(items, page=page, pages=pages, total=total),
+        client_orders_list_kb(items, page=page, pages=pages),
+    )
+
+
+async def _show_in_place(
+    callback: CallbackQuery, text: str, markup: InlineKeyboardMarkup | None
+) -> None:
+    """Показать экран в том же сообщении; если его нельзя изменить — прислать новое."""
+    try:
+        await callback.message.edit_text(  # type: ignore[union-attr]
+            text, parse_mode="HTML", reply_markup=markup
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc):
+            return
+        await callback.message.answer(  # type: ignore[union-attr]
+            text, parse_mode="HTML", reply_markup=markup
+        )
+
+
+def _back_page(callback: CallbackQuery) -> int | None:
+    """Если карточка открыта из списка — номер страницы для кнопки «К списку»."""
+    markup = getattr(callback.message, "reply_markup", None)
+    for row in getattr(markup, "inline_keyboard", None) or []:
+        for button in row:
+            data = button.callback_data or ""
+            if data.startswith("client:orders:"):
+                try:
+                    return int(data.split(":")[-1])
+                except ValueError:
+                    return 0
+    return None
+
+
 @router.message(Command("orders"))
 @router.message(F.text == "Мои заявки")
 async def my_orders(message: Message, db: Database) -> None:
     if message.from_user is None:
         return
-    items = await db.list_client_orders(message.from_user.id, limit=5)
-    if not items:
-        await message.answer("Заявок пока нет. Нажмите «Обменять RUB → USDT».")
+    text, markup = await _orders_page(db, message.from_user.id, 0)
+    await message.answer(text, parse_mode="HTML", reply_markup=markup)
+
+
+@router.callback_query(F.data.startswith("client:orders:"))
+async def my_orders_page(callback: CallbackQuery, db: Database) -> None:
+    try:
+        page = int(callback.data.split(":")[-1])  # type: ignore[union-attr]
+    except ValueError:
+        page = 0
+    text, markup = await _orders_page(db, callback.from_user.id, page)
+    await _show_in_place(callback, text, markup)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("client:open:"))
+async def my_orders_open(callback: CallbackQuery, db: Database) -> None:
+    _, _, order_id, page = callback.data.split(":")  # type: ignore[union-attr]
+    order = await db.get_order_by_id(int(order_id))
+    if order is None or callback.from_user.id != order.client_tg_id:
+        await callback.answer("Заявка не найдена", show_alert=True)
         return
-    for order in items:
-        await message.answer(
-            client_card(order),
-            parse_mode="HTML",
-            reply_markup=client_order_kb(order),
-        )
+    await _show_in_place(
+        callback,
+        client_card(order),
+        client_order_kb(order, back_page=int(page)),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "client:noop")
+async def client_noop(callback: CallbackQuery) -> None:
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("client:status:"))
@@ -314,7 +389,7 @@ async def client_status(callback: CallbackQuery, db: Database) -> None:
         await callback.message.edit_text(  # type: ignore[union-attr]
             client_card(order),
             parse_mode="HTML",
-            reply_markup=client_order_kb(order),
+            reply_markup=client_order_kb(order, back_page=_back_page(callback)),
         )
     except TelegramBadRequest as exc:
         if "message is not modified" in str(exc):
