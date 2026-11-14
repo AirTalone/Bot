@@ -19,6 +19,7 @@ class SupportAssignRequisites(StatesGroup):
     bank = State()
     detail = State()
     holder = State()
+    confirm = State()  # проверка перед отправкой клиенту
 
 
 class SupportSetRate(StatesGroup):

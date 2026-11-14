@@ -9,7 +9,7 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from exchange.client_card import client_card, fmt_rub
+from exchange.client_card import client_card, fmt_rub, fmt_rub_plain, requisites_label
 from exchange.config import Settings
 from exchange.staff_card import staff_card
 from exchange.db import Database
@@ -146,6 +146,17 @@ def _req_kb(step: str) -> InlineKeyboardMarkup:
         )
     if step == "holder":
         rows.append([InlineKeyboardButton(text="Пропустить", callback_data="reqholder:skip")])
+    if step == "confirm":
+        rows.append(
+            [InlineKeyboardButton(text="✅ Всё верно — отправить клиенту", callback_data="reqconfirm")]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(text="✏️ Банк", callback_data="reqedit:bank"),
+                InlineKeyboardButton(text="✏️ Номер", callback_data="reqedit:detail"),
+                InlineKeyboardButton(text="✏️ Получатель", callback_data="reqedit:holder"),
+            ]
+        )
     rows.append([InlineKeyboardButton(text="✖️ Отменить выдачу", callback_data="reqcancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
@@ -285,14 +296,80 @@ async def _detail_screen(state: FSMContext, db: Database, kind: str) -> str:
     return head + DETAIL_PROMPTS[kind]
 
 
-async def _ask_detail(answer, state: FSMContext, db: Database, bank: str) -> None:
-    await state.update_data(bank=bank, detail_kind="phone")
+async def _req_head(state: FSMContext, db: Database, *, with_bank: bool = True) -> str:
+    """Шапка шага: номер заявки, сумма и (если уже выбран) банк."""
+    data = await state.get_data()
+    order = await db.get_order_by_id(int(data["req_order_id"]))
+    if order is None:
+        return "🏦"
+    bank = str(data.get("bank") or "")
+    extra = f" · {escape(bank)}" if with_bank and bank else ""
+    return _order_head(order, "🏦", extra)
+
+
+async def _ask_bank(answer, state: FSMContext, db: Database) -> None:
+    await state.set_state(SupportAssignRequisites.bank)
+    await answer(
+        await _req_head(state, db, with_bank=False)
+        + "\nШаг 1 из 3 — выберите или напишите <b>банк</b>",
+        parse_mode="HTML",
+        reply_markup=_req_kb("bank"),
+    )
+
+
+async def _ask_detail(answer, state: FSMContext, db: Database) -> None:
+    """Шаг 2. Тип (телефон / карта) берём из данных — при исправлении он не сбрасывается."""
+    kind = (await state.get_data()).get("detail_kind", "phone")
     await state.set_state(SupportAssignRequisites.detail)
     await answer(
-        await _detail_screen(state, db, "phone"),
+        await _detail_screen(state, db, kind),
         parse_mode="HTML",
-        reply_markup=_req_kb("detail_phone"),
+        reply_markup=_req_kb(f"detail_{kind}"),
     )
+
+
+async def _ask_holder(answer, state: FSMContext, db: Database) -> None:
+    await state.set_state(SupportAssignRequisites.holder)
+    await answer(
+        await _req_head(state, db) + "\nШаг 3 из 3 — <b>получатель</b> (ФИО)",
+        parse_mode="HTML",
+        reply_markup=_req_kb("holder"),
+    )
+
+
+async def _show_confirm(answer, state: FSMContext, db: Database) -> None:
+    """Проверка перед отправкой: реквизиты так, как их увидит клиент."""
+    data = await state.get_data()
+    order = await db.get_order_by_id(int(data["req_order_id"]))
+    await state.set_state(SupportAssignRequisites.confirm)
+    detail = str(data.get("detail") or "")
+    holder = str(data.get("holder") or "")
+    lines = [
+        f"Банк: <b>{escape(str(data.get('bank') or ''))}</b>",
+        f"{requisites_label(detail)}: <code>{escape(detail)}</code>",
+        f"Получатель: {escape(holder)}" if holder else "Получатель: <i>не указан</i>",
+    ]
+    if order is not None:
+        lines.append(f"Сумма: <code>{fmt_rub_plain(order.amount_rub)}</code> ₽")
+    await answer(
+        await _req_head(state, db, with_bank=False)
+        + "\n\n<b>Проверьте реквизиты</b> — так их увидит клиент:\n"
+        + "<blockquote>" + "\n".join(lines) + "</blockquote>",
+        parse_mode="HTML",
+        reply_markup=_req_kb("confirm"),
+    )
+
+
+async def _next_after(answer, state: FSMContext, db: Database, step: str) -> None:
+    """После ввода поля: при исправлении — сразу к проверке, иначе — следующий шаг."""
+    if (await state.get_data()).get("editing"):
+        await _show_confirm(answer, state, db)
+    elif step == "bank":
+        await _ask_detail(answer, state, db)
+    elif step == "detail":
+        await _ask_holder(answer, state, db)
+    else:
+        await _show_confirm(answer, state, db)
 
 
 @router.callback_query(SupportAssignRequisites.detail, F.data.startswith("reqkind:"))
@@ -319,7 +396,8 @@ async def support_req_bank_button(
 ) -> None:
     idx = int(callback.data.split(":")[1])  # type: ignore[union-attr]
     await callback.answer()
-    await _ask_detail(callback.message.answer, state, db, REQ_BANKS[idx])  # type: ignore[union-attr]
+    await state.update_data(bank=REQ_BANKS[idx])
+    await _next_after(callback.message.answer, state, db, "bank")  # type: ignore[union-attr]
 
 
 @router.message(SupportAssignRequisites.bank)
@@ -328,7 +406,8 @@ async def support_req_bank(message: Message, state: FSMContext, db: Database) ->
     if not bank:
         await message.answer("Напишите название банка текстом или выберите кнопкой.")
         return
-    await _ask_detail(message.answer, state, db, bank)
+    await state.update_data(bank=bank)
+    await _next_after(message.answer, state, db, "bank")
 
 
 @router.message(SupportAssignRequisites.detail)
@@ -340,15 +419,77 @@ async def support_req_detail(message: Message, state: FSMContext, db: Database) 
         await message.answer(f"Пришлите {what} текстом.")
         return
     await state.update_data(detail=detail)
-    await state.set_state(SupportAssignRequisites.holder)
+    await _next_after(message.answer, state, db, "detail")
+
+
+@router.callback_query(SupportAssignRequisites.holder, F.data == "reqholder:skip")
+async def support_req_holder_skip(
+    callback: CallbackQuery, state: FSMContext, db: Database, settings: Settings
+) -> None:
+    if not _require_support(settings, callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await callback.answer()
+    await state.update_data(holder="")
+    await _show_confirm(callback.message.answer, state, db)  # type: ignore[union-attr]
+
+
+@router.message(SupportAssignRequisites.holder)
+async def support_req_holder(
+    message: Message, state: FSMContext, db: Database, settings: Settings
+) -> None:
+    if message.from_user is None or not _require_support(settings, message.from_user.id):
+        await state.clear()
+        return
+    holder = (message.text or "").strip()
+    if holder == "-":
+        holder = ""
+    await state.update_data(holder=holder)
+    await _show_confirm(message.answer, state, db)
+
+
+@router.callback_query(SupportAssignRequisites.confirm, F.data.startswith("reqedit:"))
+async def support_req_edit(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+    """«✏️ …» на проверке: ввести одно поле заново и вернуться к проверке."""
+    field = callback.data.split(":")[1]  # type: ignore[union-attr]
+    await state.update_data(editing=True)
+    await callback.answer()
+    answer = callback.message.answer  # type: ignore[union-attr]
+    if field == "bank":
+        await _ask_bank(answer, state, db)
+    elif field == "detail":
+        await _ask_detail(answer, state, db)
+    else:
+        await _ask_holder(answer, state, db)
+
+
+@router.callback_query(SupportAssignRequisites.confirm, F.data == "reqconfirm")
+async def support_req_confirm(
+    callback: CallbackQuery,
+    state: FSMContext,
+    orders: OrderService,
+    db: Database,
+    bot: Bot,
+    settings: Settings,
+    panel: StaffPanel,
+) -> None:
+    if not _require_support(settings, callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await callback.answer()
     data = await state.get_data()
-    order = await db.get_order_by_id(int(data["req_order_id"]))
-    bank = str(data.get("bank") or "")
-    head = _order_head(order, "🏦", f" · {escape(bank)}") if order else "🏦"
+    await _finish_requisites(
+        user_id=callback.from_user.id, holder=str(data.get("holder") or ""),
+        answer_message=callback.message,  # type: ignore[arg-type]
+        state=state, orders=orders, db=db, bot=bot, panel=panel,
+    )
+
+
+@router.message(SupportAssignRequisites.confirm)
+async def support_req_confirm_text(message: Message) -> None:
     await message.answer(
-        head + "\nШаг 3 из 3 — <b>получатель</b> (ФИО)",
-        parse_mode="HTML",
-        reply_markup=_req_kb("holder"),
+        "Реквизиты ещё не отправлены. Нажмите «✅ Всё верно — отправить клиенту» "
+        "или «✏️», чтобы исправить поле."
     )
 
 
@@ -392,49 +533,6 @@ async def _finish_requisites(
         f"✅ Реквизиты по <b>{order.public_id}</b> выданы клиенту\n" + " · ".join(parts),
     )
     await _notify_client(bot, order)
-
-
-@router.callback_query(SupportAssignRequisites.holder, F.data == "reqholder:skip")
-async def support_req_holder_skip(
-    callback: CallbackQuery,
-    state: FSMContext,
-    orders: OrderService,
-    db: Database,
-    bot: Bot,
-    settings: Settings,
-    panel: StaffPanel,
-) -> None:
-    if not _require_support(settings, callback.from_user.id):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    await callback.answer()
-    await _finish_requisites(
-        user_id=callback.from_user.id, holder="",
-        answer_message=callback.message,  # type: ignore[arg-type]
-        state=state, orders=orders, db=db, bot=bot, panel=panel,
-    )
-
-
-@router.message(SupportAssignRequisites.holder)
-async def support_req_finish(
-    message: Message,
-    state: FSMContext,
-    orders: OrderService,
-    db: Database,
-    bot: Bot,
-    settings: Settings,
-    panel: StaffPanel,
-) -> None:
-    if message.from_user is None or not _require_support(settings, message.from_user.id):
-        await state.clear()
-        return
-    holder = (message.text or "").strip()
-    if holder == "-":
-        holder = ""
-    await _finish_requisites(
-        user_id=message.from_user.id, holder=holder, answer_message=message,
-        state=state, orders=orders, db=db, bot=bot, panel=panel,
-    )
 
 
 @router.callback_query(F.data == "reqcancel")
