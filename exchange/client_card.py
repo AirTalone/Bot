@@ -89,11 +89,24 @@ def _wallet_line(order: Order) -> str:
     return "Кошелёк USDT: не указан"
 
 
+def requisites_label(detail: str | None) -> str:
+    """Подпись к реквизиту по количеству цифр: карта 16–19, телефон 10–12."""
+    digits = sum(ch.isdigit() for ch in detail or "")
+    if 16 <= digits <= 19:
+        return "Карта"
+    if 10 <= digits <= 12:
+        return "Телефон (СБП)"
+    return "Номер"
+
+
 def _requisites_block(order: Order) -> str:
     lines = []
     if order.requisites_bank:
         lines.append(f"Банк: <b>{escape(order.requisites_bank)}</b>")
-    lines.append(f"Номер: <code>{escape(order.requisites_detail or '')}</code>")
+    lines.append(
+        f"{requisites_label(order.requisites_detail)}: "
+        f"<code>{escape(order.requisites_detail or '')}</code>"
+    )
     if order.requisites_holder:
         lines.append(f"Получатель: {escape(order.requisites_holder)}")
     lines.append(f"Сумма: <code>{fmt_rub_plain(order.amount_rub)}</code> ₽")

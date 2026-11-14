@@ -135,6 +135,15 @@ def _req_kb(step: str) -> InlineKeyboardMarkup:
             for i, name in enumerate(REQ_BANKS)
         ]
         rows += [buttons[i : i + 3] for i in range(0, len(buttons), 3)]
+    # Шаг 2: по умолчанию телефон (СБП), карта — отдельной кнопкой
+    if step == "detail_phone":
+        rows.append(
+            [InlineKeyboardButton(text="💳 Номер карты вместо телефона", callback_data="reqkind:card")]
+        )
+    if step == "detail_card":
+        rows.append(
+            [InlineKeyboardButton(text="📱 Телефон (СБП) вместо карты", callback_data="reqkind:phone")]
+        )
     if step == "holder":
         rows.append([InlineKeyboardButton(text="Пропустить", callback_data="reqholder:skip")])
     rows.append([InlineKeyboardButton(text="✖️ Отменить выдачу", callback_data="reqcancel")])
@@ -261,17 +270,47 @@ async def support_req_start(
     )
 
 
-async def _ask_detail(answer, state: FSMContext, db: Database, bank: str) -> None:
+# Что спрашиваем на шаге 2: телефон для СБП (основное) или номер карты
+DETAIL_PROMPTS = {
+    "phone": "\nШаг 2 из 3 — <b>номер телефона</b> (СБП)",
+    "card": "\nШаг 2 из 3 — <b>номер карты</b>",
+}
+
+
+async def _detail_screen(state: FSMContext, db: Database, kind: str) -> str:
     data = await state.get_data()
     order = await db.get_order_by_id(int(data["req_order_id"]))
-    await state.update_data(bank=bank)
-    await state.set_state(SupportAssignRequisites.detail)
+    bank = str(data.get("bank") or "")
     head = _order_head(order, "🏦", f" · {escape(bank)}") if order else "🏦"
+    return head + DETAIL_PROMPTS[kind]
+
+
+async def _ask_detail(answer, state: FSMContext, db: Database, bank: str) -> None:
+    await state.update_data(bank=bank, detail_kind="phone")
+    await state.set_state(SupportAssignRequisites.detail)
     await answer(
-        head + "\nШаг 2 из 3 — <b>номер</b> карты / телефона",
+        await _detail_screen(state, db, "phone"),
         parse_mode="HTML",
-        reply_markup=_req_kb("detail"),
+        reply_markup=_req_kb("detail_phone"),
     )
+
+
+@router.callback_query(SupportAssignRequisites.detail, F.data.startswith("reqkind:"))
+async def support_req_detail_kind(
+    callback: CallbackQuery, state: FSMContext, db: Database
+) -> None:
+    """Переключение шага 2: телефон (СБП) ⇄ номер карты — в том же сообщении."""
+    kind = "card" if callback.data == "reqkind:card" else "phone"
+    await state.update_data(detail_kind=kind)
+    try:
+        await callback.message.edit_text(  # type: ignore[union-attr]
+            await _detail_screen(state, db, kind),
+            parse_mode="HTML",
+            reply_markup=_req_kb(f"detail_{kind}"),
+        )
+    except Exception:
+        pass
+    await callback.answer()
 
 
 @router.callback_query(SupportAssignRequisites.bank, F.data.startswith("reqbank:"))
@@ -296,7 +335,9 @@ async def support_req_bank(message: Message, state: FSMContext, db: Database) ->
 async def support_req_detail(message: Message, state: FSMContext, db: Database) -> None:
     detail = (message.text or "").strip()
     if not detail:
-        await message.answer("Пришлите номер карты или телефона текстом.")
+        kind = (await state.get_data()).get("detail_kind", "phone")
+        what = "номер карты" if kind == "card" else "номер телефона"
+        await message.answer(f"Пришлите {what} текстом.")
         return
     await state.update_data(detail=detail)
     await state.set_state(SupportAssignRequisites.holder)
