@@ -23,6 +23,7 @@ from exchange.keyboards import (
     no_video_kb,
     support_contact_kb,
     client_back_kb,
+    client_cancel_confirm_kb,
     client_main_kb,
     client_order_kb,
     client_orders_list_kb,
@@ -422,26 +423,80 @@ async def client_status(callback: CallbackQuery, db: Database) -> None:
     await callback.answer("Обновлено")
 
 
-@router.callback_query(F.data.startswith("client:cancel:"))
-async def client_cancel(
-    callback: CallbackQuery, orders: OrderService, db: Database
-) -> None:
-    order_id = int(callback.data.split(":")[-1])  # type: ignore[union-attr]
-    order = await db.get_order_by_id(order_id)
+CANCEL_QUESTION = (
+    "\n\n❓ <b>Точно отменить заявку?</b>\n"
+    "Отменённую заявку вернуть нельзя — для обмена придётся создать новую."
+)
+
+
+async def _own_order(callback: CallbackQuery, db: Database, order_id: str):
+    """Заявка этого клиента или None (тогда уже ответили «не найдена»)."""
+    order = await db.get_order_by_id(int(order_id))
     if order is None or callback.from_user.id != order.client_tg_id:
         await callback.answer("Заявка не найдена", show_alert=True)
+        return None
+    return order
+
+
+def _page_arg(value: str) -> int | None:
+    return None if value == "-" else int(value)
+
+
+@router.callback_query(F.data.startswith("client:cancel:"))
+async def client_cancel(callback: CallbackQuery, db: Database) -> None:
+    """Шаг 1: не отменяем сразу, а спрашиваем подтверждение в этом же сообщении."""
+    order = await _own_order(callback, db, callback.data.split(":")[-1])  # type: ignore[union-attr]
+    if order is None:
+        return
+    await _show_in_place(
+        callback,
+        client_card(order) + CANCEL_QUESTION,
+        client_cancel_confirm_kb(order, back_page=_back_page(callback)),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("client:cancelno:"))
+async def client_cancel_no(callback: CallbackQuery, db: Database) -> None:
+    """Передумал — возвращаем обычную карточку."""
+    _, _, order_id, page = callback.data.split(":")  # type: ignore[union-attr]
+    order = await _own_order(callback, db, order_id)
+    if order is None:
+        return
+    await _show_in_place(
+        callback,
+        client_card(order),
+        client_order_kb(order, back_page=_page_arg(page)),
+    )
+    await callback.answer("Заявка остаётся в работе")
+
+
+@router.callback_query(F.data.startswith("client:cancelyes:"))
+async def client_cancel_yes(
+    callback: CallbackQuery, orders: OrderService, db: Database
+) -> None:
+    """Шаг 2: подтвердил — отменяем."""
+    _, _, order_id, page = callback.data.split(":")  # type: ignore[union-attr]
+    order = await _own_order(callback, db, order_id)
+    if order is None:
         return
     try:
         order = await orders.cancel(
             order, reason="Отменена клиентом", by_tg_id=callback.from_user.id
         )
     except OrderError as exc:
+        # Например, статус успел смениться — показываем актуальную карточку
+        await _show_in_place(
+            callback,
+            client_card(order),
+            client_order_kb(order, back_page=_page_arg(page)),
+        )
         await callback.answer(str(exc), show_alert=True)
         return
     await callback.message.answer(  # type: ignore[union-attr]
         client_card(order),
         parse_mode="HTML",
-        reply_markup=client_order_kb(order),
+        reply_markup=client_order_kb(order, back_page=_page_arg(page)),
     )
     await callback.answer("Отменено")
 

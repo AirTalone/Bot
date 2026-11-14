@@ -104,6 +104,23 @@ def client_orders_list_kb(
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def client_cancel_confirm_kb(order: Order, *, back_page: int | None = None) -> InlineKeyboardMarkup:
+    """Второе подтверждение отмены. back_page переносим, чтобы не потерять «К списку»."""
+    tail = f"{order.id}:{'-' if back_page is None else back_page}"
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="✅ Да, отменить", callback_data=f"client:cancelyes:{tail}"
+                ),
+                InlineKeyboardButton(
+                    text="« Нет, оставить", callback_data=f"client:cancelno:{tail}"
+                ),
+            ]
+        ]
+    )
+
+
 def client_order_kb(order: Order, *, back_page: int | None = None) -> InlineKeyboardMarkup:
     """Кнопки карточки клиента. back_page — открыта из «Мои заявки» (кнопка «К списку»)."""
     rows: list[list[InlineKeyboardButton]] = []
