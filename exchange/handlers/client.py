@@ -63,6 +63,18 @@ async def start_exchange(
     )
 
 
+# Стоит выше обработчиков ввода (сумма, адрес): иначе нажатие «Мои заявки»
+# посреди создания заявки принималось бы за сумму / адрес кошелька.
+@router.message(Command("orders"))
+@router.message(F.text == "Мои заявки")
+async def my_orders(message: Message, state: FSMContext, db: Database) -> None:
+    if message.from_user is None:
+        return
+    await state.clear()  # бросаем незаконченный ввод
+    text, markup = await _orders_page(db, message.from_user.id, 0)
+    await message.answer(text, parse_mode="HTML", reply_markup=markup)
+
+
 def _amount_prompt(settings: Settings, rates: RateService, error: str = "") -> str:
     """Экран «Сколько рублей хотите обменять?» (с ошибкой сверху, если ввели не то)."""
     lines = [
@@ -350,15 +362,6 @@ def _back_page(callback: CallbackQuery) -> int | None:
                 except ValueError:
                     return 0
     return None
-
-
-@router.message(Command("orders"))
-@router.message(F.text == "Мои заявки")
-async def my_orders(message: Message, db: Database) -> None:
-    if message.from_user is None:
-        return
-    text, markup = await _orders_page(db, message.from_user.id, 0)
-    await message.answer(text, parse_mode="HTML", reply_markup=markup)
 
 
 @router.callback_query(F.data.startswith("client:orders:"))
