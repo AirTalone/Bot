@@ -96,7 +96,7 @@ async def wallet_set_start(
         data={"wallet_order_id": order.id, "back_page": _back_page(callback)},
         text=f"Заявка <b>{order.public_id}</b>\n"
         f"{current}"
-        "Пришлите адрес USDT (TRC-20 / как принимаете).",
+        "Пришлите адрес USDT (TRC-20).",
         reply_markup=_back_kb(order.id),
     )
 
