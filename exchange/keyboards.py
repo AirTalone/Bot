@@ -114,7 +114,7 @@ def client_cancel_confirm_kb(order: Order, *, back_page: int | None = None) -> I
                     text="✅ Да, отменить", callback_data=f"client:cancelyes:{tail}"
                 ),
                 InlineKeyboardButton(
-                    text="« Нет, оставить", callback_data=f"client:cancelno:{tail}"
+                    text="❌ Нет, оставить", callback_data=f"client:cancelno:{tail}"
                 ),
             ]
         ]
