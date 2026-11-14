@@ -8,7 +8,13 @@ from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
-from exchange.client_card import client_card, client_orders_list, fmt_rub, fmt_usdt
+from exchange.client_card import (
+    CLOSED_STATUSES,
+    client_card,
+    client_orders_list,
+    fmt_rub,
+    fmt_usdt,
+)
 from exchange.config import Settings
 from exchange.staff_card import staff_card
 from exchange.db import Database
@@ -286,24 +292,33 @@ async def _notify_staff_new_order(bot: Bot, settings: Settings, order) -> None:
             logger.exception("Failed to notify staff %s", tg_id)
 
 
-ORDERS_PAGE_SIZE = 5
+# Сколько закрытых заявок на одной странице «Истории»
+ORDERS_PAGE_SIZE = 6
+ACTIVE_STATUSES = frozenset(OrderStatus) - CLOSED_STATUSES
 
 
 async def _orders_page(
     db: Database, client_tg_id: int, page: int
 ) -> tuple[str, InlineKeyboardMarkup | None]:
-    """Текст и кнопки страницы «Мои заявки» (page с 0, выходит за край — прижимаем)."""
-    total = await db.count_client_orders(client_tg_id)
-    if total == 0:
+    """
+    Текст и кнопки «Мои заявки»: заявки в работе — всегда сверху,
+    история листается страницами (page с 0, выход за край прижимаем).
+    """
+    active = await db.list_client_orders(client_tg_id, statuses=ACTIVE_STATUSES)
+    total = await db.count_client_orders(client_tg_id, statuses=CLOSED_STATUSES)
+    if not active and total == 0:
         return "Заявок пока нет. Нажмите «Обменять RUB → USDT».", None
-    pages = (total + ORDERS_PAGE_SIZE - 1) // ORDERS_PAGE_SIZE
+    pages = max(1, (total + ORDERS_PAGE_SIZE - 1) // ORDERS_PAGE_SIZE)
     page = max(0, min(page, pages - 1))
-    items = await db.list_client_orders(
-        client_tg_id, limit=ORDERS_PAGE_SIZE, offset=page * ORDERS_PAGE_SIZE
+    history = await db.list_client_orders(
+        client_tg_id,
+        statuses=CLOSED_STATUSES,
+        limit=ORDERS_PAGE_SIZE,
+        offset=page * ORDERS_PAGE_SIZE,
     )
     return (
-        client_orders_list(items, page=page, pages=pages, total=total),
-        client_orders_list_kb(items, page=page, pages=pages),
+        client_orders_list(active, history),
+        client_orders_list_kb(active, history, page=page, pages=pages),
     )
 
 

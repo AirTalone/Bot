@@ -85,6 +85,20 @@ def _new_public_id() -> str:
     return f"EX-{body}"
 
 
+def _client_filter(
+    client_tg_id: int, statuses: Iterable[OrderStatus] | None
+) -> tuple[str, tuple]:
+    """WHERE для заявок клиента, по желанию — только с этими статусами."""
+    if statuses is None:
+        return "client_tg_id = ?", (client_tg_id,)
+    values = [OrderStatus(s).value for s in statuses]
+    placeholders = ",".join("?" for _ in values) or "NULL"
+    return (
+        f"client_tg_id = ? AND status IN ({placeholders})",
+        (client_tg_id, *values),
+    )
+
+
 def _row_to_order(row: aiosqlite.Row) -> Order:
     extra_raw = row["extra_json"] or "{}"
     try:
@@ -227,24 +241,32 @@ class Database:
         return [_row_to_order(r) for r in rows]
 
     async def list_client_orders(
-        self, client_tg_id: int, *, limit: int = 10, offset: int = 0
+        self,
+        client_tg_id: int,
+        *,
+        limit: int = 10,
+        offset: int = 0,
+        statuses: Iterable[OrderStatus] | None = None,
     ) -> list[Order]:
+        where, params = _client_filter(client_tg_id, statuses)
         cursor = await self.conn.execute(
-            """
+            f"""
             SELECT * FROM orders
-            WHERE client_tg_id = ?
+            WHERE {where}
             ORDER BY id DESC
             LIMIT ? OFFSET ?
             """,
-            (client_tg_id, limit, offset),
+            (*params, limit, offset),
         )
         rows = await cursor.fetchall()
         return [_row_to_order(r) for r in rows]
 
-    async def count_client_orders(self, client_tg_id: int) -> int:
+    async def count_client_orders(
+        self, client_tg_id: int, *, statuses: Iterable[OrderStatus] | None = None
+    ) -> int:
+        where, params = _client_filter(client_tg_id, statuses)
         cursor = await self.conn.execute(
-            "SELECT COUNT(*) FROM orders WHERE client_tg_id = ?",
-            (client_tg_id,),
+            f"SELECT COUNT(*) FROM orders WHERE {where}", params
         )
         row = await cursor.fetchone()
         return int(row[0]) if row else 0

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton, ReplyKeyboardMarkup
 
-from exchange.client_card import fmt_rub, status_icon
+from exchange.client_card import fmt_rub, short_date, status_icon
 from exchange.models import Order
 from exchange.statuses import OrderStatus
 
@@ -74,18 +74,19 @@ def client_skip_address_kb() -> InlineKeyboardMarkup:
 
 
 def client_orders_list_kb(
-    orders: list[Order], *, page: int, pages: int
+    active: list[Order], history: list[Order], *, page: int, pages: int
 ) -> InlineKeyboardMarkup:
-    """«Мои заявки»: по кнопке на заявку + листание страниц."""
-    rows: list[list[InlineKeyboardButton]] = [
-        [
-            InlineKeyboardButton(
-                text=f"{status_icon(o)} {o.public_id} · {fmt_rub(o.amount_rub)} ₽",
-                callback_data=f"client:open:{o.id}:{page}",
-            )
-        ]
-        for o in orders
-    ]
+    """«Мои заявки»: заявки в работе по одной в ряд, история по две + листание."""
+
+    def button(order: Order, tail: str) -> InlineKeyboardButton:
+        return InlineKeyboardButton(
+            text=f"{status_icon(order)} {fmt_rub(order.amount_rub)} ₽ · {tail}",
+            callback_data=f"client:open:{order.id}:{page}",
+        )
+
+    rows: list[list[InlineKeyboardButton]] = [[button(o, "в работе")] for o in active]
+    for i in range(0, len(history), 2):
+        rows.append([button(o, short_date(o)) for o in history[i : i + 2]])
     if pages > 1:
         nav: list[InlineKeyboardButton] = []
         if page > 0:
