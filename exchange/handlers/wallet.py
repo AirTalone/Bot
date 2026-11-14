@@ -81,11 +81,6 @@ async def wallet_set_start(
         await callback.answer("Заявка уже закрыта", show_alert=True)
         return
 
-    current = (
-        f"Сейчас: <code>{escape(order.usdt_address)}</code>\n"
-        if order.has_usdt_address
-        else "Сейчас адрес не указан.\n"
-    )
     # Ввод — в личке (если кнопку нажали в рабочей группе, вопрос придёт в личку)
     await start_staff_input(
         callback,
@@ -94,10 +89,26 @@ async def wallet_set_start(
         new_state=SetUsdtAddress.waiting,
         # back_page — карточку открыли из «Мои заявки»: вернём кнопку «К списку»
         data={"wallet_order_id": order.id, "back_page": _back_page(callback)},
-        text=f"Заявка <b>{order.public_id}</b>\n"
-        f"{current}"
-        "Пришлите адрес USDT (TRC-20).",
+        text=_address_prompt(order),
         reply_markup=_back_kb(order.id),
+    )
+
+
+def _address_prompt(order) -> str:
+    """Экран «Укажите кошелёк USDT»."""
+    current = (
+        f"Сейчас: <code>{escape(order.usdt_address)}</code>\n"
+        if order.has_usdt_address
+        else ""
+    )
+    return (
+        "👛 <b>Укажите кошелёк USDT</b>\n"
+        f"Заявка <b>{escape(order.public_id)}</b>\n"
+        f"{current}\n"
+        "<blockquote>Сеть: TRC-20 (Tron)\n"
+        "Адрес начинается с T</blockquote>\n\n"
+        "Скопируйте адрес в приложении кошелька и пришлите сюда.\n"
+        "⚠️ Проверьте сеть: USDT в другой сети потеряется."
     )
 
 
