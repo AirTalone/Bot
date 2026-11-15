@@ -10,27 +10,105 @@
   действовать (админ — может всегда).
 - Ввод текста (реквизиты, причины, TxID) идёт в личке сотрудника с ботом,
   чтобы не засорять группу.
+
+Режим тем (группа — форум, в настройках группы включены «Темы»):
+- Каждая заявка — своя тема «🆕 EX-XXXXXX · 25 000 ₽». Значок в названии
+  меняется по статусу; закрытые заявки — тема закрывается.
+- В теме: карточка с кнопками (закреплена, правится на месте), PDF-чек
+  (переименован в EX-XXXXXX_25000.pdf) и видео перевода — сразу, как пришли,
+  и история: смена статуса, кто взял / отпустил заявку.
+- Новые сообщения в теме дают уведомление, поэтому карточку не «всплываем».
+Режим включается сам, если группа — форум (проверяется при первом обращении).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections import defaultdict
+from datetime import datetime
+from html import escape
 
 from aiogram import Bot
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State
 from aiogram.fsm.storage.base import StorageKey
-from aiogram.types import CallbackQuery, User
+from aiogram.types import BufferedInputFile, CallbackQuery, User
 
+from exchange.client_card import MOSCOW_TZ, fmt_rub, fmt_rub_plain
 from exchange.config import Settings
 from exchange.db import Database
 from exchange.keyboards import staff_card_kb
-from exchange.models import Order
+from exchange.models import Order, utcnow
 from exchange.staff_card import staff_card
 from exchange.statuses import OrderStatus
 
 logger = logging.getLogger(__name__)
+
+# ----- Режим тем -----
+
+# Значок в названии темы по статусу заявки
+TOPIC_ICONS: dict[OrderStatus, str] = {
+    OrderStatus.AWAITING_REQUISITES: "🆕",
+    OrderStatus.AWAITING_PAYMENT: "💳",
+    OrderStatus.CHECKING_RECEIPT: "🔎",
+    OrderStatus.RECEIPT_REJECTED: "⚠️",
+    OrderStatus.AWAITING_SUPPORT_REVIEW: "🔔",
+    OrderStatus.AWAITING_PAYOUT: "💸",
+    OrderStatus.COMPLETED: "✅",
+    OrderStatus.CANCELLED: "❌",
+    OrderStatus.EXPIRED: "⌛",
+    OrderStatus.DISPUTED: "⚖️",
+}
+
+# Запись в истории темы при смене статуса
+STATUS_EVENTS: dict[OrderStatus, str] = {
+    OrderStatus.AWAITING_REQUISITES: "🆕 Нужны реквизиты",
+    OrderStatus.AWAITING_PAYMENT: "💳 Реквизиты выданы клиенту — ждём оплату",
+    OrderStatus.CHECKING_RECEIPT: "🔎 Клиент прислал чек — идёт автопроверка",
+    OrderStatus.RECEIPT_REJECTED: "⚠️ Чек не прошёл автопроверку — проверьте вручную",
+    OrderStatus.AWAITING_SUPPORT_REVIEW: "🔔 <b>Проверьте оплату</b>",
+    OrderStatus.AWAITING_PAYOUT: "💸 <b>Оплата подтверждена — нужна выплата USDT</b>",
+    OrderStatus.COMPLETED: "✅ USDT выплачены — заявка закрыта",
+    OrderStatus.CANCELLED: "❌ Заявка отменена",
+    OrderStatus.EXPIRED: "⌛ Время оплаты истекло",
+    OrderStatus.DISPUTED: "⚖️ <b>Заявка в споре</b>",
+}
+
+TOPIC_CLOSED_STATUSES = frozenset(
+    {OrderStatus.COMPLETED, OrderStatus.CANCELLED, OrderStatus.EXPIRED}
+)
+
+
+def topic_title(order: Order) -> str:
+    """«🆕 EX-UXFB39 · 25 000 ₽» (Telegram: до 128 символов)."""
+    icon = TOPIC_ICONS.get(order.status, "•")
+    return f"{icon} {order.public_id} · {fmt_rub(order.amount_rub)} ₽"[:128]
+
+
+def receipt_filename(order: Order) -> str:
+    """Имя PDF в теме: EX-UXFB39_25000.pdf — сразу видно заявку и сумму."""
+    return f"{order.public_id}_{fmt_rub_plain(order.amount_rub)}.pdf"
+
+
+def status_event_text(order: Order, now: datetime | None = None) -> str:
+    when = (now or utcnow()).astimezone(MOSCOW_TZ).strftime("%H:%M")
+    text = f"<i>{when}</i> · " + STATUS_EVENTS.get(order.status, order.status_label)
+    details = ""
+    if order.status == OrderStatus.CANCELLED and order.cancel_reason:
+        details = f"Причина: {escape(order.cancel_reason)}"
+    elif order.status == OrderStatus.DISPUTED and order.support_note:
+        details = f"Причина: {escape(order.support_note)}"
+    elif order.status == OrderStatus.RECEIPT_REJECTED and order.receipt_check_message:
+        details = escape(order.receipt_check_message)
+    elif order.status == OrderStatus.COMPLETED and order.payout_txid:
+        details = f"TxID: <code>{escape(order.payout_txid)}</code>"
+    return f"{text}\n{details}" if details else text
+
+
+class _TopicUnavailable(Exception):
+    """Тему создать не получилось — карточка пойдёт в общий чат по-старому."""
 
 # На этих статусах карточка «всплывает» вниз с уведомлением
 ATTENTION_STATUSES = frozenset(
@@ -58,16 +136,229 @@ class StaffPanel:
         self.bot = bot
         self.settings = settings
         self.db = db
+        self._forum: bool | None = None
+        # Одна синхронизация заявки за раз — иначе чек/видео выложатся дважды
+        self._locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     @property
     def enabled(self) -> bool:
         return self.settings.staff_chat_id is not None
 
+    @property
+    def chat_id(self) -> int:
+        return int(self.settings.staff_chat_id)  # type: ignore[arg-type]
+
+    async def topics_enabled(self) -> bool:
+        """Группа — форум (включены «Темы»)? Ответ запоминаем."""
+        if not self.enabled:
+            return False
+        if self._forum is None:
+            try:
+                chat = await self.bot.get_chat(self.chat_id)
+            except Exception:
+                logger.warning("Не удалось узнать, включены ли темы в группе", exc_info=True)
+                return False  # не запоминаем — спросим в следующий раз
+            self._forum = bool(getattr(chat, "is_forum", False))
+        return self._forum
+
     async def sync(self, order: Order) -> None:
-        """Создать / обновить карточку заявки в группе."""
+        """Создать / обновить карточку (или тему) заявки в группе."""
         if not self.enabled:
             return
-        chat_id = int(self.settings.staff_chat_id)  # type: ignore[arg-type]
+        async with self._locks[order.id]:
+            if await self.topics_enabled():
+                try:
+                    await self._sync_topic(order)
+                    return
+                except _TopicUnavailable:
+                    logger.exception(
+                        "Тема для %s не создалась — карточка в общий чат. "
+                        "Дайте боту право «Управление темами».",
+                        order.public_id,
+                    )
+            await self._sync_card(order)
+
+    # ----- Режим тем -----
+
+    async def _sync_topic(self, order: Order) -> None:
+        chat_id = self.chat_id
+        owner = await self.db.get_owner(order.id)
+        text = staff_card_text(order, owner)
+        kb = staff_card_kb(order, owner_id=owner[0] if owner else None)
+        card = await self.db.get_staff_card(order.id)
+        topic = await self.db.get_staff_topic(order.id)
+        if topic is not None and topic["chat_id"] != chat_id:
+            topic = None  # группу сменили — заводим тему заново
+
+        if topic is None:
+            title = topic_title(order)
+            try:
+                created = await self.bot.create_forum_topic(chat_id, name=title)
+            except Exception as exc:
+                raise _TopicUnavailable from exc
+            topic = await self.db.create_staff_topic(
+                order.id, chat_id=chat_id,
+                thread_id=created.message_thread_id, title=title,
+            )
+            if card is not None:
+                # Старая карточка в общем чате (до включения тем) больше не нужна
+                await self._delete(card[0], card[1])
+                card = None
+        thread = int(topic["thread_id"])
+
+        closed = order.status in TOPIC_CLOSED_STATUSES
+        if topic["closed"] and not closed:
+            await self._safe(self.bot.reopen_forum_topic(chat_id, thread), "reopen topic")
+            await self.db.update_staff_topic(order.id, closed=0)
+
+        # 1. Карточка: закреплена в теме, правится на месте
+        status_changed = card is not None and card[2] != order.status.value
+        await self._topic_card(order, chat_id, thread, text, kb, card)
+
+        # 2. История: смена статуса и того, кто ведёт заявку
+        if status_changed:
+            await self._post(chat_id, thread, status_event_text(order))
+        owner_id = owner[0] if owner else None
+        if topic["owner_id"] != owner_id:
+            if owner is not None:
+                await self._post(chat_id, thread, f"🙋 Заявку взял {escape(owner[1])}")
+            else:
+                await self._post(chat_id, thread, "↩️ Заявку отпустили — она свободна")
+            await self.db.update_staff_topic(order.id, owner_id=owner_id)
+
+        # 3. Чек и видео — сразу, как только клиент их прислал
+        receipt_key = order.receipt_file_unique_id or order.receipt_file_id
+        if order.receipt_file_id and topic["receipt_posted"] != receipt_key:
+            await self._post_receipt(order, chat_id, thread)
+            await self.db.update_staff_topic(order.id, receipt_posted=receipt_key)
+        video_id = (order.extra or {}).get("payment_video_file_id")
+        if video_id and topic["video_posted"] != video_id:
+            await self._post_video(order, chat_id, thread, video_id)
+            await self.db.update_staff_topic(order.id, video_posted=video_id)
+
+        # 4. Название темы со значком статуса; закрытая заявка — тема закрыта
+        title = topic_title(order)
+        if title != topic["title"]:
+            ok = await self._safe(
+                self.bot.edit_forum_topic(chat_id, thread, name=title), "rename topic"
+            )
+            if ok:
+                await self.db.update_staff_topic(order.id, title=title)
+        if closed and not topic["closed"]:
+            await self._safe(self.bot.close_forum_topic(chat_id, thread), "close topic")
+            await self.db.update_staff_topic(order.id, closed=1)
+
+    async def _topic_card(self, order, chat_id, thread, text, kb, card) -> None:
+        if card is not None and card[0] == chat_id:
+            try:
+                await self.bot.edit_message_text(
+                    text, chat_id=chat_id, message_id=card[1],
+                    parse_mode="HTML", reply_markup=kb,
+                )
+                if card[2] != order.status.value:
+                    await self.db.set_staff_card(
+                        order.id, chat_id=chat_id, message_id=card[1],
+                        status=order.status.value,
+                    )
+                return
+            except TelegramBadRequest as exc:
+                if "message is not modified" in str(exc):
+                    return
+                logger.warning("topic card edit failed for %s: %s", order.public_id, exc)
+        try:
+            msg = await self.bot.send_message(
+                chat_id, text, parse_mode="HTML", reply_markup=kb,
+                message_thread_id=thread,
+            )
+        except Exception:
+            logger.exception("topic card send failed for %s", order.public_id)
+            return
+        await self.db.set_staff_card(
+            order.id, chat_id=chat_id, message_id=msg.message_id,
+            status=order.status.value,
+        )
+        await self._safe(
+            self.bot.pin_chat_message(
+                chat_id, msg.message_id, disable_notification=True
+            ),
+            "pin card",
+        )
+
+    async def _post_receipt(self, order: Order, chat_id: int, thread: int) -> None:
+        """PDF-чек в тему, переименованный в EX-XXXXXX_25000.pdf."""
+        caption = f"📄 Чек {order.public_id} · {fmt_rub(order.amount_rub)} ₽"
+        file_id = order.receipt_file_id
+        try:
+            buffer = await self.bot.download(file_id)
+            data = buffer.getvalue() if buffer is not None else b""
+            if data.startswith(b"%PDF"):
+                await self.bot.send_document(
+                    chat_id,
+                    BufferedInputFile(data, filename=receipt_filename(order)),
+                    caption=caption,
+                    message_thread_id=thread,
+                )
+                return
+        except Exception:
+            logger.warning("receipt re-upload failed for %s", order.public_id, exc_info=True)
+        # Не PDF (старое фото) или скачать не вышло — шлём как есть
+        try:
+            await self.bot.send_document(
+                chat_id, file_id, caption=caption, message_thread_id=thread
+            )
+        except TelegramBadRequest:
+            await self._safe(
+                self.bot.send_photo(
+                    chat_id, file_id, caption=caption, message_thread_id=thread
+                ),
+                "send receipt photo",
+            )
+
+    async def _post_video(
+        self, order: Order, chat_id: int, thread: int, file_id: str
+    ) -> None:
+        kind = (order.extra or {}).get("payment_video_kind") or "video"
+        caption = f"🎥 Видео перевода {order.public_id}"
+        if kind == "video_note":
+            call = self.bot.send_video_note(chat_id, file_id, message_thread_id=thread)
+        elif kind == "document":
+            call = self.bot.send_document(
+                chat_id, file_id, caption=caption, message_thread_id=thread
+            )
+        else:
+            call = self.bot.send_video(
+                chat_id, file_id, caption=caption, message_thread_id=thread
+            )
+        await self._safe(call, "send video")
+
+    async def _post(self, chat_id: int, thread: int, text: str) -> None:
+        await self._safe(
+            self.bot.send_message(
+                chat_id, text, parse_mode="HTML", message_thread_id=thread
+            ),
+            "post to topic",
+        )
+
+    async def _delete(self, chat_id: int, message_id: int) -> None:
+        try:
+            await self.bot.delete_message(chat_id=chat_id, message_id=message_id)
+        except Exception:
+            pass  # старше 48 ч или уже удалено
+
+    @staticmethod
+    async def _safe(call, what: str) -> bool:
+        """Выполнить вызов Telegram; ошибку — в лог, работу не прерываем."""
+        try:
+            await call
+            return True
+        except Exception:
+            logger.warning("staff topic: %s failed", what, exc_info=True)
+            return False
+
+    # ----- Без тем: одна карточка на заявку в общем чате -----
+
+    async def _sync_card(self, order: Order) -> None:
+        chat_id = self.chat_id
         owner = await self.db.get_owner(order.id)
         text = staff_card_text(order, owner)
         kb = staff_card_kb(order, owner_id=owner[0] if owner else None)

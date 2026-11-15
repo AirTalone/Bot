@@ -10,11 +10,13 @@
 
 from __future__ import annotations
 
+import math
 import re
+from datetime import datetime
 from html import escape
 from zoneinfo import ZoneInfo
 
-from exchange.models import Order
+from exchange.models import Order, utcnow
 from exchange.rates.pricing import round_usdt_amount
 from exchange.statuses import OrderStatus
 
@@ -89,6 +91,30 @@ def _wallet_line(order: Order) -> str:
     return "Кошелёк USDT: не указан"
 
 
+# Как банк называется у нас (кнопки саппорта) → как его видит клиент.
+# Сотрудники по-прежнему видят своё название (staff_card).
+CLIENT_BANK_NAMES = {
+    "тинькофф": "Т-Банк",
+    "тиньков": "Т-Банк",
+    "tinkoff": "Т-Банк",
+    "сбер": "Сбербанк",
+}
+
+
+def client_bank_name(bank: str | None) -> str:
+    """
+    Название банка для клиента — всегда со словом «Банк»:
+    «Тинькофф» → «Т-Банк», «Сбер» → «Сбербанк», «Альфа» → «Альфа Банк».
+    """
+    name = (bank or "").strip()
+    if not name:
+        return ""
+    name = CLIENT_BANK_NAMES.get(name.lower(), name)
+    if "банк" not in name.lower() and "bank" not in name.lower():
+        name += " Банк"
+    return name
+
+
 def requisites_label(detail: str | None) -> str:
     """Подпись к реквизиту по количеству цифр: карта 16–19, телефон 10–12."""
     digits = sum(ch.isdigit() for ch in detail or "")
@@ -99,10 +125,36 @@ def requisites_label(detail: str | None) -> str:
     return "Номер"
 
 
+TIMER_BAR_CELLS = 10
+
+
+def deadline_timer(order: Order, now: datetime | None = None) -> str:
+    """
+    «⏳ ▓▓▓▓▓▓▓▓░░ 24 мин (до 08:40 МСК)» — полоска убывает к сроку оплаты.
+    Пересчитывается при каждом показе, а открытую карточку оплаты
+    бот сам обновляет (exchange/payment_timer.py).
+    """
+    if not order.payment_deadline_at:
+        return ""
+    deadline = order.payment_deadline_at.astimezone(MOSCOW_TZ).strftime("%H:%M")
+    left = (order.payment_deadline_at - (now or utcnow())).total_seconds()
+    if left <= 0:
+        return f"⌛ <b>Время на оплату вышло</b> (до {deadline} МСК)"
+    # Полная полоска = время от выдачи реквизитов до срока
+    total = left
+    if order.requisites_at:
+        total = max(left, (order.payment_deadline_at - order.requisites_at).total_seconds())
+    filled = max(1, math.ceil(left / total * TIMER_BAR_CELLS))
+    bar = "▓" * filled + "░" * (TIMER_BAR_CELLS - filled)
+    minutes = math.ceil(left / 60)
+    icon = "🔥" if minutes <= 5 else "⏳"
+    return f"{icon} {bar} <b>{minutes} мин</b> (до {deadline} МСК)"
+
+
 def _requisites_block(order: Order) -> str:
     lines = []
     if order.requisites_bank:
-        lines.append(f"Банк: <b>{escape(order.requisites_bank)}</b>")
+        lines.append(f"Банк: <b>{escape(client_bank_name(order.requisites_bank))}</b>")
     lines.append(
         f"{requisites_label(order.requisites_detail)}: "
         f"<code>{escape(order.requisites_detail or '')}</code>"
@@ -173,7 +225,93 @@ def _show_wallet(order: Order) -> bool:
     return True
 
 
+def requisites_quote(
+    *, bank: str | None, detail: str | None, holder: str | None, amount_rub: float | None
+) -> str:
+    """
+    Врезка с реквизитами: «Банк: …», «Номер: …», (получатель), «Сумма: …».
+    Номер и сумма копируются нажатием.
+    Тот же вид оператор видит на проверке перед отправкой.
+    """
+    number_label = "Номер карты" if requisites_label(detail) == "Карта" else "Номер"
+    lines = []
+    bank_name = client_bank_name(bank)
+    if bank_name:
+        lines.append(f"Банк: <b>{escape(bank_name)}</b>")
+    lines.append(f"{number_label}: <code>{escape(detail or '')}</code>")
+    if holder:
+        lines.append(f"Получатель: {escape(holder)}")
+    if amount_rub is not None:
+        lines.append(f"Сумма: <code>{fmt_rub_plain(amount_rub)}</code> ₽")
+    return "<blockquote>" + "\n".join(lines) + "</blockquote>"
+
+
+def requisites_title(detail: str | None) -> str:
+    """Заголовок раздела реквизитов: «РЕКВИЗИТЫ · СБП» / «· КАРТА»."""
+    label = requisites_label(detail)
+    if label == "Телефон (СБП)":
+        return "РЕКВИЗИТЫ · СБП"
+    if label == "Карта":
+        return "РЕКВИЗИТЫ · КАРТА"
+    return "РЕКВИЗИТЫ"
+
+
+def _card_payment(order: Order) -> str:
+    """
+    Экран оплаты — разделы с заголовками капсом:
+    шапка с таймером-полоской → РЕКВИЗИТЫ → КАК ОПЛАТИТЬ → ВАЖНО.
+    """
+    top = f"💳 <b>ЗАЯВКА {order.public_id}</b>"
+    timer = deadline_timer(order)
+    if timer:
+        top += f"\n{timer}"
+
+    requisites = (
+        f"<b>{requisites_title(order.requisites_detail)}</b>\n"
+        + requisites_quote(
+            bank=order.requisites_bank,
+            detail=order.requisites_detail,
+            holder=order.requisites_holder,
+            amount_rub=order.amount_rub,
+        )
+    )
+
+    pay = (
+        f"Ровно <b>{fmt_rub(order.amount_rub)} ₽</b>, "
+        "<b>ТОЛЬКО ОДНИМ</b> переводом"
+    )
+    if (order.extra or {}).get("video_required", True) is False:
+        # Доверенный клиент — без видео
+        steps = [pay, "«Я оплатил» → чек PDF"]
+    else:
+        steps = [
+            "Включите запись экрана 🎥 — от входа в банк до успешной оплаты",
+            pay,
+            "«Я оплатил» → чек PDF + видео",
+        ]
+    how = "<b>КАК ОПЛАТИТЬ</b>\n" + "\n".join(
+        f"{i}. {step}" for i, step in enumerate(steps, 1)
+    )
+
+    bank = client_bank_name(order.requisites_bank)
+    target = f"только в <b>{escape(bank)}</b>" if bank else "только по реквизитам выше"
+    rules = (
+        "<b>ВАЖНО</b>\n"
+        f"⛔ Переводите {target}. Перевод в другой банк — "
+        "деньги будут утеряны, вернуть их мы не сможем.\n\n"
+        "⛔ Оплата частями (несколькими переводами) — <b>грубое нарушение "
+        "правил обмена</b>. Такая оплата не засчитывается. Если это уже "
+        "произошло — сразу напишите в «💬 Поддержка» и укажите номер заявки "
+        f"{order.public_id}."
+    )
+    # Строку обмена и «Кошелёк: не указан» здесь не показываем —
+    # на шаге оплаты это лишнее (кошелёк — кнопкой под карточкой)
+    return "\n\n".join([top, requisites, how, rules])
+
+
 def _card_minimal(order: Order) -> str:
+    if order.status == OrderStatus.AWAITING_PAYMENT and order.requisites_detail:
+        return _card_payment(order)
     icon, title = STATUS_VIEW[order.status]
     parts = [
         f"{icon} <b>{title}</b>\nЗаявка {order.public_id}",

@@ -28,6 +28,7 @@ from exchange.keyboards import (
     client_order_kb,
     client_orders_list_kb,
     client_skip_address_kb,
+    upload_back_kb,
 )
 from exchange.rates import RateService
 from exchange.services import OrderError, OrderService
@@ -77,25 +78,34 @@ async def my_orders(message: Message, state: FSMContext, db: Database) -> None:
 
 
 def _amount_prompt(settings: Settings, rates: RateService, error: str = "") -> str:
-    """Экран «Сколько рублей хотите обменять?» (с ошибкой сверху, если ввели не то)."""
-    lines = [
-        f"Курс: <b>{rates.client_rate():.2f} ₽</b> за 1 USDT",
-        f"Сумма: от {fmt_rub(settings.min_amount_rub)} "
-        f"до {fmt_rub(settings.max_amount_rub)} ₽",
+    """
+    Экран «Сколько рублей хотите обменять?» (с ошибкой сверху, если ввели не то).
+    Сверху отдельной строкой — текущий курс (главное), под ним во врезке
+    курс для крупных сумм и лимиты, внизу — вопрос.
+    """
+    rate = rates.client_rate()
+    head = f"💱 Курс сейчас: <b>{rate:.2f} ₽</b> за 1 USDT"
+
+    tiers = [
+        (settings.amount_tier_30k, settings.amount_discount_30k),
+        (settings.amount_tier_40k, settings.amount_discount_40k),
     ]
-    if settings.amount_discount_30k > 0:
-        lines.append(
-            f"Свыше {fmt_rub(settings.amount_tier_30k)} ₽ — курс лучше "
-            f"на {settings.amount_discount_30k:g} ₽"
-        )
-    if settings.amount_discount_40k > 0:
-        lines.append(
-            f"Свыше {fmt_rub(settings.amount_tier_40k)} ₽ — курс лучше "
-            f"на {settings.amount_discount_40k:g} ₽"
-        )
+    details = []
+    tier_lines = [
+        f"• свыше {fmt_rub(tier)} ₽ — <b>{rate - discount:.2f} ₽</b>"
+        for tier, discount in tiers
+        if discount > 0
+    ]
+    if tier_lines:
+        details.append("Выгоднее на крупную сумму:\n" + "\n".join(tier_lines))
+    details.append(
+        f"Сумма обмена: от {fmt_rub(settings.min_amount_rub)} "
+        f"до {fmt_rub(settings.max_amount_rub)} ₽"
+    )
     text = (
-        "💰 <b>Сколько рублей хотите обменять?</b>\n\n"
-        "<blockquote>" + "\n".join(lines) + "</blockquote>\n\n"
+        head + "\n"
+        "<blockquote>" + "\n\n".join(details) + "</blockquote>\n\n"
+        "💰 <b>Сколько рублей хотите обменять?</b>\n"
         "Напишите сумму числом, например: 15000"
     )
     if error:
@@ -138,10 +148,27 @@ async def back_to_menu(
     await callback.answer()
 
 
-@router.message(Command("cancel"), StateFilter(ClientCreateOrder, ClientUploadReceipt))
-async def cancel_fsm(message: Message, state: FSMContext) -> None:
+@router.message(Command("cancel"), StateFilter(ClientUploadReceipt))
+async def cancel_upload(message: Message, state: FSMContext, db: Database) -> None:
+    """Отмена загрузки чека/видео → сразу «Мои заявки»."""
     await state.clear()
-    await message.answer("Ввод отменён.", reply_markup=client_main_kb())
+    if message.from_user is None:
+        return
+    text, markup = await _orders_page(db, message.from_user.id, 0)
+    await message.answer(text, parse_mode="HTML", reply_markup=markup)
+
+
+@router.message(Command("cancel"), StateFilter(ClientCreateOrder))
+async def cancel_create(
+    message: Message, state: FSMContext, settings: Settings, rates: RateService
+) -> None:
+    """Отмена создания заявки → главное меню (как кнопка «Назад»)."""
+    await state.clear()
+    await message.answer(
+        welcome_text(settings, message.from_user.id if message.from_user else None, rates),
+        reply_markup=client_main_kb(),
+        parse_mode="HTML",
+    )
 
 
 @router.message(ClientCreateOrder.amount)
@@ -170,13 +197,15 @@ async def process_amount(
     discount_note = ""
     if quote.amount_discount_rub > 0:
         discount_note = (
-            f"\nСкидка по сумме: −{quote.amount_discount_rub:g} к курсу"
+            f"\n🎁 Выгода от суммы: курс лучше на {quote.amount_discount_rub:g} ₽"
         )
     await message.answer(
-        f"Сумма: <b>{fmt_rub(amount)} ₽</b>\n"
-        f"Курс: <b>{quote.suggested_rate:.2f} ₽</b> за 1 USDT{discount_note}\n"
-        f"≈ <b>{fmt_usdt(usdt)} USDT</b>\n\n"
-        "Пришлите адрес USDT (TRC-20)\n"
+        "🔄 <b>Ваш обмен</b>\n\n"
+        f"📤 Отдаёте: <b>{fmt_rub(amount)} ₽</b>\n"
+        f"📥 Получаете: <b>≈ {fmt_usdt(usdt)} USDT</b>\n"
+        f"💱 Курс: <b>{quote.suggested_rate:.2f} ₽</b> за 1 USDT"
+        f"{discount_note}\n\n"
+        "Куда отправить USDT? Пришлите адрес кошелька (TRC-20)\n"
         "или нажмите «Указать позже».",
         parse_mode="HTML",
         reply_markup=client_skip_address_kb(),
@@ -366,7 +395,13 @@ def _back_page(callback: CallbackQuery) -> int | None:
 
 
 @router.callback_query(F.data.startswith("client:orders:"))
-async def my_orders_page(callback: CallbackQuery, db: Database) -> None:
+async def my_orders_page(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+    # «« К моим заявкам» с шага загрузки чека/видео — бросаем загрузку
+    if await state.get_state() in {
+        ClientUploadReceipt.waiting_file.state,
+        ClientUploadReceipt.waiting_video.state,
+    }:
+        await state.clear()
     try:
         page = int(callback.data.split(":")[-1])  # type: ignore[union-attr]
     except ValueError:
@@ -551,9 +586,11 @@ async def client_upload_start(
         f"📄 <b>{order.public_id}</b> · {fmt_rub(order.amount_rub)} ₽\n"
         "Шаг 1 из 2 — пришлите <b>чек в формате PDF</b>.\n"
         + PDF_HINT
-        + "\n\nПосле чека попросим видео перевода.\n/cancel — отменить загрузку."
+        + "\n\nПосле чека попросим видео перевода."
     )
-    await callback.message.answer(text, parse_mode="HTML")  # type: ignore[union-attr]
+    await callback.message.answer(  # type: ignore[union-attr]
+        text, parse_mode="HTML", reply_markup=upload_back_kb()
+    )
     await callback.answer()
 
 
@@ -659,8 +696,9 @@ async def client_upload_video(
     if video is None:
         await message.answer(
             "Пришлите, пожалуйста, <b>видео перевода</b> — запись экрана "
-            "из приложения банка.\n/cancel — отменить загрузку.",
+            "из приложения банка.",
             parse_mode="HTML",
+            reply_markup=no_video_kb(),
         )
         return
     data = await state.get_data()
@@ -753,6 +791,7 @@ async def _notify_staff_receipt(
 async def client_upload_wrong(message: Message) -> None:
     await message.answer(
         "Принимаем только <b>чек в формате PDF</b>. " + PDF_HINT
-        + " Пришлите его сюда файлом.\n/cancel — отменить загрузку.",
+        + " Пришлите его сюда файлом.",
         parse_mode="HTML",
+        reply_markup=upload_back_kb(),
     )

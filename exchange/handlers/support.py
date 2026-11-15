@@ -9,8 +9,14 @@ from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
-from exchange.client_card import client_card, fmt_rub, fmt_rub_plain, requisites_label
+from exchange.client_card import (
+    client_card, fmt_rub, fmt_rub_plain, requisites_label, requisites_quote,
+    requisites_title,
+)
 from exchange.config import Settings
+from exchange.requisites_check import (
+    looks_like_card, looks_like_phone, normalize_card, normalize_phone,
+)
 from exchange.staff_card import staff_card
 from exchange.db import Database
 from exchange.keyboards import client_order_kb, support_home_kb, support_order_kb
@@ -283,8 +289,9 @@ async def support_req_start(
 
 # Что спрашиваем на шаге 2: телефон для СБП (основное) или номер карты
 DETAIL_PROMPTS = {
-    "phone": "\nШаг 2 из 3 — <b>номер телефона</b> (СБП)",
-    "card": "\nШаг 2 из 3 — <b>номер карты</b>",
+    "phone": "\nШаг 2 из 3 — <b>номер телефона</b> (СБП)\n"
+    "Например: +7 900 123-45-67",
+    "card": "\nШаг 2 из 3 — <b>номер карты</b>\nНапример: 2200 1234 5678 9012",
 }
 
 
@@ -344,17 +351,20 @@ async def _show_confirm(answer, state: FSMContext, db: Database) -> None:
     await state.set_state(SupportAssignRequisites.confirm)
     detail = str(data.get("detail") or "")
     holder = str(data.get("holder") or "")
-    lines = [
-        f"Банк: <b>{escape(str(data.get('bank') or ''))}</b>",
-        f"{requisites_label(detail)}: <code>{escape(detail)}</code>",
-        f"Получатель: {escape(holder)}" if holder else "Получатель: <i>не указан</i>",
-    ]
-    if order is not None:
-        lines.append(f"Сумма: <code>{fmt_rub_plain(order.amount_rub)}</code> ₽")
+    # Ровно та же врезка, что у клиента (Тинькофф → Т-Банк и т.д.)
+    quote = requisites_quote(
+        bank=str(data.get("bank") or ""),
+        detail=detail,
+        holder=holder,
+        amount_rub=order.amount_rub if order is not None else None,
+    )
+    if not holder:
+        quote += "\n<i>Получатель не указан</i>"
     await answer(
         await _req_head(state, db, with_bank=False)
-        + "\n\n<b>Проверьте реквизиты</b> — так их увидит клиент:\n"
-        + "<blockquote>" + "\n".join(lines) + "</blockquote>",
+        + "\n\n<b>Проверьте реквизиты</b> — так их увидит клиент:\n\n"
+        + f"<b>{requisites_title(detail)}</b>\n"
+        + quote,
         parse_mode="HTML",
         reply_markup=_req_kb("confirm"),
     )
@@ -412,11 +422,28 @@ async def support_req_bank(message: Message, state: FSMContext, db: Database) ->
 
 @router.message(SupportAssignRequisites.detail)
 async def support_req_detail(message: Message, state: FSMContext, db: Database) -> None:
-    detail = (message.text or "").strip()
-    if not detail:
-        kind = (await state.get_data()).get("detail_kind", "phone")
+    raw = (message.text or "").strip()
+    kind = (await state.get_data()).get("detail_kind", "phone")
+    if not raw:
         what = "номер карты" if kind == "card" else "номер телефона"
         await message.answer(f"Пришлите {what} текстом.")
+        return
+    # Проверка номера: ни цифрой больше, ни цифрой меньше
+    try:
+        if kind == "card":
+            detail = normalize_card(raw)
+        else:
+            detail = normalize_phone(raw)
+    except ValueError as exc:
+        tip = ""
+        if kind == "phone" and looks_like_card(raw):
+            tip = "\n\nПохоже на номер карты — нажмите «💳 Номер карты вместо телефона»."
+        elif kind == "card" and looks_like_phone(raw):
+            tip = "\n\nПохоже на телефон — нажмите «📱 Телефон (СБП) вместо карты»."
+        await message.answer(
+            f"{exc}{tip}\n\nПришлите номер ещё раз.",
+            reply_markup=_req_kb(f"detail_{kind}"),
+        )
         return
     await state.update_data(detail=detail)
     await _next_after(message.answer, state, db, "detail")

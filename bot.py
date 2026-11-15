@@ -28,6 +28,7 @@ from exchange.handlers import setup_routers
 from exchange.rates import RateService
 from exchange.rates.samples import RateSampleStore
 from exchange.rates.service import default_samples_path
+from exchange.payment_timer import setup_payment_timer
 from exchange.receipt import build_receipt_checker
 from exchange.screen import setup_screen
 from exchange.services import OrderService
@@ -109,6 +110,10 @@ async def main() -> None:
     order_service.on_change = panel.sync
     if panel.enabled:
         logger.info("Рабочая группа сотрудников: %s", settings.staff_chat_id)
+        if await panel.topics_enabled():
+            logger.info("В группе включены темы — у каждой заявки своя тема")
+        else:
+            logger.info("Темы в группе выключены — карточки заявок в общем чате")
         # Обновить карточки активных заявок (новый вид после обновления бота)
         for order in await db.list_by_statuses(CLIENT_VISIBLE_ACTIVE, limit=200):
             await panel.sync(order)
@@ -124,6 +129,8 @@ async def main() -> None:
     dp.update.middleware(ContextMiddleware(ctx))
     # Каждое действие пользователя заменяет прошлое сообщение бота
     setup_screen(bot, dp)
+    # Таймер «Осталось N мин» на карточке оплаты обновляется сам
+    payment_timer = setup_payment_timer(bot, db)
     setup_routers(dp)
 
     # Меню команд слева от поля ввода в Telegram (без обязательного набора /start)
@@ -147,6 +154,7 @@ async def main() -> None:
     rates_task = asyncio.create_task(
         rates_loop(rate_service, settings.rate_refresh_sec)
     )
+    timer_task = asyncio.create_task(payment_timer.loop())
 
     me = await bot.get_me()
     snap = rate_service.snapshot()
@@ -163,6 +171,7 @@ async def main() -> None:
     finally:
         expire_task.cancel()
         rates_task.cancel()
+        timer_task.cancel()
         await samples.close()
         await db.close()
 

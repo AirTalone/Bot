@@ -362,6 +362,9 @@ class ClientOrderKbTests(unittest.TestCase):
         active = kb_data(OrderStatus.AWAITING_PAYMENT)
         self.assertIn("client:status:1", active)
         self.assertNotIn("client:new", active)
+        # На экране оплаты кнопки кошелька нет, после подтверждения — есть
+        self.assertNotIn("wallet:set:1", active)
+        self.assertIn("wallet:set:1", kb_data(OrderStatus.AWAITING_PAYOUT))
 
 
 class RequisitesPromptTests(unittest.TestCase):
@@ -522,6 +525,51 @@ class ClientCardTests(unittest.TestCase):
         self.assertIn("07:20", text)  # 04:20 UTC = 07:20 МСК
         self.assertIn("<code>25000</code>", text)
 
+    def test_deadline_timer_and_single_transfer(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from exchange.client_card import client_card, deadline_timer
+
+        now = datetime(2026, 11, 15, 5, 0, tzinfo=timezone.utc)
+        order = self._order(
+            OrderStatus.AWAITING_PAYMENT,
+            requisites_detail="79105935831",
+            payment_deadline_at=now + timedelta(minutes=23, seconds=10),
+        )
+        self.assertIn("<b>24 мин</b>", deadline_timer(order, now))
+        # Реквизиты не заданы → полоска полная (10 клеток)
+        self.assertIn("▓" * 10, deadline_timer(order, now))
+        self.assertIn("08:23", deadline_timer(order, now))
+        self.assertIn("🔥", deadline_timer(order, now + timedelta(minutes=20)))
+        self.assertIn("вышло", deadline_timer(order, now + timedelta(minutes=30)))
+        self.assertIn("<b>ТОЛЬКО ОДНИМ</b> переводом", client_card(order))
+        self.assertIn("будут утеряны", client_card(order))
+        # У нас «Тинькофф», клиент видит «Т-Банк»
+        tbank = self._order(
+            OrderStatus.AWAITING_PAYMENT, requisites_bank="Тинькофф",
+            requisites_detail="79105935831",
+        )
+        self.assertIn("Т-Банк", client_card(tbank))
+        self.assertNotIn("Тинькофф", client_card(tbank))
+        # Клиенту — всегда со словом «Банк»
+        from exchange.client_card import client_bank_name
+
+        self.assertEqual(client_bank_name("Альфа"), "Альфа Банк")
+        self.assertEqual(client_bank_name("Сбер"), "Сбербанк")
+        self.assertEqual(client_bank_name("Т-Банк"), "Т-Банк")
+        self.assertEqual(client_bank_name(""), "")
+        self.assertIn("грубое нарушение", client_card(order))
+        self.assertIn("РЕКВИЗИТЫ · СБП", client_card(order))
+
+    def test_payment_timer_finds_pay_button(self) -> None:
+        from exchange.keyboards import client_order_kb
+        from exchange.payment_timer import _payment_order_id
+
+        paying = self._order(OrderStatus.AWAITING_PAYMENT)
+        self.assertEqual(_payment_order_id(client_order_kb(paying)), paying.id)
+        checking = self._order(OrderStatus.CHECKING_RECEIPT)
+        self.assertIsNone(_payment_order_id(client_order_kb(checking)))
+
     def test_cancel_reason_hides_tech_id(self) -> None:
         from exchange.client_card import client_card
 
@@ -531,6 +579,35 @@ class ClientCardTests(unittest.TestCase):
         text = client_card(order)
         self.assertIn("Отменена клиентом", text)
         self.assertNotIn("123456", text)
+
+
+class RequisitesCheckTests(unittest.TestCase):
+    """Номер от оператора: ни цифрой больше, ни цифрой меньше."""
+
+    def test_phone_formats(self) -> None:
+        from exchange.requisites_check import normalize_phone
+
+        for raw in ("+7 910 593 58 31", "89105935831", "9105935831",
+                    "+7 (910) 593-58-31", "79105935831"):
+            self.assertEqual(normalize_phone(raw), "+7 910 593-58-31", raw)
+
+    def test_phone_wrong_length_or_prefix(self) -> None:
+        from exchange.requisites_check import normalize_phone
+
+        for raw in ("+7 910 593 58 3", "+7 910 593 58 311", "910593583",
+                    "+7 495 123-45-67", "123"):
+            with self.assertRaises(ValueError, msg=raw):
+                normalize_phone(raw)
+
+    def test_card(self) -> None:
+        from exchange.requisites_check import normalize_card
+
+        self.assertEqual(normalize_card("4111111111111111"), "4111 1111 1111 1111")
+        for raw in ("4111111111111112",  # опечатка в цифре
+                    "411111111111111",   # 15 цифр
+                    "41111111111111111"):  # 17 цифр, не сходится
+            with self.assertRaises(ValueError, msg=raw):
+                normalize_card(raw)
 
 
 class ScreenTrackerTests(unittest.TestCase):
@@ -629,6 +706,11 @@ class StaffPanelTests(unittest.IsolatedAsyncioTestCase):
                 self.message_id = mid
 
         class FakeBot:
+            async def get_chat(self, chat_id):
+                from types import SimpleNamespace
+
+                return SimpleNamespace(is_forum=False)  # обычная группа, без тем
+
             async def send_message(self, chat_id, text, **kw):
                 mid = next(counter)
                 calls.append(("send", chat_id, mid, text, kw.get("reply_markup")))
@@ -698,6 +780,115 @@ class StaffPanelTests(unittest.IsolatedAsyncioTestCase):
         # «Взять» вторым — владелец не меняется
         owner = await self.db.take_order(order.id, tg_id=3, name="@other")
         self.assertEqual(owner[0], 2)
+
+
+class StaffTopicsTests(unittest.IsolatedAsyncioTestCase):
+    """Группа-форум: у каждой заявки своя тема с карточкой, чеком и видео."""
+
+    async def asyncSetUp(self) -> None:
+        from io import BytesIO
+        from types import SimpleNamespace
+
+        from exchange.staff_panel import StaffPanel
+
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.settings = _settings(database_path=db_path, staff_chat_id=-100500)
+        self.db = Database(db_path)
+        await self.db.connect()
+
+        calls = self.calls = []
+        counter = iter(range(1000, 2000))
+
+        class FakeBot:
+            async def get_chat(self, chat_id):
+                return SimpleNamespace(is_forum=True)
+
+            async def create_forum_topic(self, chat_id, name):
+                calls.append(("topic", name))
+                return SimpleNamespace(message_thread_id=77)
+
+            async def edit_forum_topic(self, chat_id, thread, name):
+                calls.append(("rename", name))
+
+            async def close_forum_topic(self, chat_id, thread):
+                calls.append(("close", thread))
+
+            async def reopen_forum_topic(self, chat_id, thread):
+                calls.append(("reopen", thread))
+
+            async def pin_chat_message(self, chat_id, message_id, **kw):
+                calls.append(("pin", message_id))
+
+            async def send_message(self, chat_id, text, **kw):
+                mid = next(counter)
+                calls.append(("send", kw.get("message_thread_id"), mid, text))
+                return SimpleNamespace(message_id=mid)
+
+            async def edit_message_text(self, text, chat_id, message_id, **kw):
+                calls.append(("edit", message_id, text))
+
+            async def delete_message(self, chat_id, message_id):
+                calls.append(("delete", message_id))
+
+            async def download(self, file_id):
+                return BytesIO(b"%PDF-1.4 ok")
+
+            async def send_document(self, chat_id, document, **kw):
+                name = getattr(document, "filename", document)
+                calls.append(("doc", kw.get("message_thread_id"), name))
+
+            async def send_video(self, chat_id, video, **kw):
+                calls.append(("video", kw.get("message_thread_id"), video))
+
+        self.panel = StaffPanel(FakeBot(), self.settings, self.db)
+        self.orders = OrderService(
+            db=self.db, settings=self.settings,
+            receipt_checker=MockReceiptChecker(), on_change=self.panel.sync,
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.db.close()
+        self.tmp.cleanup()
+
+    async def test_order_topic_lifecycle(self) -> None:
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        public = order.public_id
+        # Новая заявка → тема с её номером, карточка в теме и закреплена
+        self.assertIn(("topic", f"🆕 {public} · 25\xa0000 ₽"), self.calls)
+        card = next(c for c in self.calls if c[0] == "send")
+        self.assertEqual(card[1], 77)
+        self.assertIn(("pin", card[2]), self.calls)
+
+        # Реквизиты → карточка правится на месте, запись в истории, новое название
+        order = await self.orders.assign_requisites(
+            order, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7900")
+        )
+        self.assertIn(("edit", card[2]), [c[:2] for c in self.calls])
+        self.assertTrue(any(c[0] == "send" and "ждём оплату" in c[3] for c in self.calls))
+        self.assertIn(("rename", f"💳 {public} · 25\xa0000 ₽"), self.calls)
+
+        # Чек с видео → PDF (переименован) и видео сразу в теме, ровно по одному разу
+        order, _ = await self.orders.submit_receipt(
+            order, file_id="pdf1", file_unique_id="u1", file_bytes=b"ok",
+            filename="чек.pdf", mime_type="application/pdf",
+            video_file_id="vid1", video_kind="video",
+        )
+        docs = [c for c in self.calls if c[0] == "doc"]
+        videos = [c for c in self.calls if c[0] == "video"]
+        self.assertEqual(docs, [("doc", 77, f"{public}_25000.pdf")])
+        self.assertEqual(videos, [("video", 77, "vid1")])
+        await self.panel.sync(order)  # повторная синхронизация файлы не дублирует
+        self.assertEqual(len([c for c in self.calls if c[0] == "doc"]), 1)
+
+        # Отмена → тема закрывается
+        await self.orders.cancel(order, reason="тест")
+        self.assertIn(("close", 77), self.calls)
+        # Новой темы не создавалось, карточка в общий чат не уходила
+        self.assertEqual(len([c for c in self.calls if c[0] == "topic"]), 1)
+        self.assertTrue(all(c[1] == 77 for c in self.calls if c[0] == "send"))
 
 
 class StatsTests(unittest.IsolatedAsyncioTestCase):
@@ -984,6 +1175,11 @@ class ReceiptFlowIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.upd = 0
 
     async def asyncTearDown(self) -> None:
+        # Роутеры — общие на модуль: отцепляем, чтобы следующий тест
+        # мог подключить их к своему диспетчеру
+        for router in list(self.dp.sub_routers):
+            router._parent_router = None
+        self.dp.sub_routers.clear()
         await self.db.close()
         self.tmp.cleanup()
 
@@ -1018,6 +1214,17 @@ class ReceiptFlowIntegrationTests(unittest.IsolatedAsyncioTestCase):
 
         return {"document": Document(file_id="pdf1", file_unique_id="p1",
                                      file_name="чек.pdf", mime_type="application/pdf")}
+
+    async def test_cancel_upload_goes_to_my_orders(self) -> None:
+        order = await self._order_waiting_payment(42)
+        await self._feed(42, data=f"client:upload:{order.id}")
+        await self._feed(42, text="/cancel", entities=[
+            {"type": "bot_command", "offset": 0, "length": 7}])
+        self.assertIn("Ваши заявки", self.sent[-1])
+        self.assertIn("5\xa0000 ₽", self.sent[-1])
+        # Загрузка брошена: PDF после отмены уже не принимается как чек
+        self.assertIsNone(await self.dp.fsm.get_context(
+            self.bot, chat_id=42, user_id=42).get_state())
 
     async def test_photo_rejected_pdf_then_video(self) -> None:
         from aiogram.types import PhotoSize, Video

@@ -185,6 +185,20 @@ async def cmd_chatid(message: Message, settings: Settings) -> None:
     )
 
 
+@router.message(F.migrate_to_chat_id)
+async def group_migrated(message: Message) -> None:
+    """
+    Обычная группа стала супергруппой (например, включили «Темы») —
+    у неё новый ID, его нужно вписать в STAFF_CHAT_ID.
+    """
+    logger.warning(
+        "Группа «%s» стала супергруппой: новый ID %s — впишите его в STAFF_CHAT_ID "
+        "и перезапустите бота",
+        message.chat.title,
+        message.migrate_to_chat_id,
+    )
+
+
 @router.my_chat_member()
 async def bot_added_to_chat(event: ChatMemberUpdated) -> None:
     """Бота добавили в группу — пишем ID в лог."""

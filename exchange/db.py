@@ -76,7 +76,24 @@ CREATE TABLE IF NOT EXISTS order_owners (
     name TEXT NOT NULL,
     taken_at TEXT NOT NULL
 );
+
+-- Тема (топик) заявки в рабочей группе-форуме: карточка, чек, видео, история
+CREATE TABLE IF NOT EXISTS staff_topics (
+    order_id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL,
+    title TEXT NOT NULL DEFAULT '',
+    receipt_posted TEXT,          -- file_unique_id чека, уже выложенного в тему
+    video_posted TEXT,            -- file_id видео, уже выложенного в тему
+    owner_id INTEGER,             -- кто вёл заявку при прошлой синхронизации
+    closed INTEGER NOT NULL DEFAULT 0
+);
 """
+
+# Поля staff_topics, которые можно менять через update_staff_topic
+STAFF_TOPIC_FIELDS = frozenset(
+    {"title", "receipt_posted", "video_posted", "owner_id", "closed"}
+)
 
 
 def _new_public_id() -> str:
@@ -370,6 +387,49 @@ class Database:
                 status = excluded.status
             """,
             (order_id, chat_id, message_id, status),
+        )
+        await self.conn.commit()
+
+    # ----- Темы заявок в группе-форуме -----
+
+    async def get_staff_topic(self, order_id: int) -> dict | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM staff_topics WHERE order_id = ?", (order_id,)
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    async def create_staff_topic(
+        self, order_id: int, *, chat_id: int, thread_id: int, title: str
+    ) -> dict:
+        await self.conn.execute(
+            """
+            INSERT INTO staff_topics (order_id, chat_id, thread_id, title)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(order_id) DO UPDATE SET
+                chat_id = excluded.chat_id,
+                thread_id = excluded.thread_id,
+                title = excluded.title,
+                receipt_posted = NULL,
+                video_posted = NULL,
+                owner_id = NULL,
+                closed = 0
+            """,
+            (order_id, chat_id, thread_id, title),
+        )
+        await self.conn.commit()
+        return await self.get_staff_topic(order_id)  # type: ignore[return-value]
+
+    async def update_staff_topic(self, order_id: int, **fields) -> None:
+        unknown = set(fields) - STAFF_TOPIC_FIELDS
+        if unknown:
+            raise ValueError(f"unknown staff_topics fields: {unknown}")
+        if not fields:
+            return
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        await self.conn.execute(
+            f"UPDATE staff_topics SET {assignments} WHERE order_id = ?",
+            (*fields.values(), order_id),
         )
         await self.conn.commit()
 

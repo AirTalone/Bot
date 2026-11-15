@@ -25,11 +25,22 @@ def support_contact_kb(username: str) -> InlineKeyboardMarkup | None:
     )
 
 
+UPLOAD_BACK_BUTTON = InlineKeyboardButton(
+    text="« К моим заявкам", callback_data="client:orders:0"
+)
+
+
+def upload_back_kb() -> InlineKeyboardMarkup:
+    """Шаг «чек PDF»: выйти из загрузки в «Мои заявки»."""
+    return InlineKeyboardMarkup(inline_keyboard=[[UPLOAD_BACK_BUTTON]])
+
+
 def no_video_kb() -> InlineKeyboardMarkup:
-    """Шаг «видео перевода»: если видео нет."""
+    """Шаг «видео перевода»: если видео нет; выход в «Мои заявки»."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="🚫 Нет видео", callback_data="client:novideo")]
+            [InlineKeyboardButton(text="🚫 Нет видео", callback_data="client:novideo")],
+            [UPLOAD_BACK_BUTTON],
         ]
     )
 
@@ -133,9 +144,10 @@ def client_order_kb(order: Order, *, back_page: int | None = None) -> InlineKeyb
                 )
             ]
         )
+    # На экране оплаты кнопки кошелька нет — клиент сосредоточен на переводе;
+    # кошелёк можно указать до или после оплаты
     if order.status in {
         OrderStatus.AWAITING_REQUISITES,
-        OrderStatus.AWAITING_PAYMENT,
         OrderStatus.RECEIPT_REJECTED,
         OrderStatus.AWAITING_SUPPORT_REVIEW,
         OrderStatus.AWAITING_PAYOUT,
