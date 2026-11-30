@@ -30,6 +30,8 @@ class Settings:
     support_ids: frozenset[int]
     # Рабочая группа сотрудников: туда приходят карточки заявок. None — по-старому, в личку.
     staff_chat_id: int | None
+    # Чат инфы: туда алерты «курс CC не обновляется». None — в личку админам.
+    info_chat_id: int | None
     # Юзернейм оператора поддержки для клиентов (без @)
     support_contact: str
     usdt_rate_rub: float
@@ -105,6 +107,7 @@ def load_settings() -> Settings:
         admin_ids=_parse_id_set(os.getenv("ADMIN_IDS", "")),
         support_ids=_parse_id_set(os.getenv("SUPPORT_IDS", "")),
         staff_chat_id=_parse_optional_int(os.getenv("STAFF_CHAT_ID", "")),
+        info_chat_id=_parse_optional_int(os.getenv("INFO_CHAT_ID", "")),
         support_contact=os.getenv("SUPPORT_CONTACT", "Georgina771").strip().lstrip("@"),
         usdt_rate_rub=float(os.getenv("USDT_RATE_RUB", "90")),
         spread_percent=float(os.getenv("SPREAD_PERCENT", "2")),
@@ -125,7 +128,7 @@ def load_settings() -> Settings:
         rate_mode=os.getenv("RATE_MODE", "auto").strip().lower(),
         rate_formula=os.getenv("RATE_FORMULA", "cc").strip().lower(),
         target_income_percent=float(os.getenv("TARGET_INCOME_PERCENT", "1.25")),
-        rate_refresh_sec=int(os.getenv("RATE_REFRESH_SEC", "60")),
+        rate_refresh_sec=int(os.getenv("RATE_REFRESH_SEC", "15")),
         rate_timeout_sec=float(os.getenv("RATE_TIMEOUT_SEC", "15")),
         cryptocards_api_url=os.getenv(
             "CRYPTOCARDS_API_URL", "https://cryptocards.ws/api/account"

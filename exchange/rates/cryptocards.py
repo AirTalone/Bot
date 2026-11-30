@@ -48,7 +48,7 @@ MAX_SANE_RATE = 300.0
 
 # Скачок подтверждён, если второй замер отличается от первого не больше чем на 1%
 JUMP_CONFIRM_PERCENT = 1.0
-# После скольких сетевых ошибок подряд писать админам (проблема с токеном — сразу)
+# После скольких неудачных проверок подряд слать алерт (любая причина)
 ALERT_AFTER_FAILURES = 3
 # Повтор оповещения, пока курс не починится
 ALERT_REPEAT = timedelta(minutes=60)
@@ -413,7 +413,8 @@ class CcRateTracker:
         env_ukey: str = "",
         cookie: str = "",
         rate_field: str = "rate",
-        timeout_sec: float = 15.0,
+        timeout_sec: float = 10.0,
+        attempts: int = 1,
         max_age: timedelta = timedelta(minutes=30),
         max_jump_percent: float = 5.0,
         fallback_hint: str = "запасной курс Rapira",
@@ -427,6 +428,9 @@ class CcRateTracker:
         self.cookie = cookie
         self.rate_field = rate_field
         self.timeout_sec = timeout_sec
+        # Попыток внутри одной проверки. 1 — одна проверка = один запрос,
+        # следующая будет через RATE_REFRESH_SEC.
+        self.attempts = max(1, attempts)
         self.max_age = max_age
         self.max_jump_percent = max_jump_percent
         self.fallback_hint = fallback_hint
@@ -461,6 +465,7 @@ class CcRateTracker:
             cookie=self.cookie,
             rate_field=self.rate_field,
             timeout_sec=self.timeout_sec,
+            attempts=self.attempts,
         )
 
     async def set_credentials(
@@ -563,8 +568,7 @@ class CcRateTracker:
         self.error = message
         self.error_kind = kind
         logger.warning("Курс CC не получен (%s, %s подряд): %s", kind, self.failures, message)
-        urgent = kind in (AUTH, CONFIG)
-        if not urgent and self.failures < ALERT_AFTER_FAILURES:
+        if self.failures < ALERT_AFTER_FAILURES:
             return
         if self._last_alert_at is not None and now - self._last_alert_at < ALERT_REPEAT:
             return
@@ -584,21 +588,22 @@ class CcRateTracker:
         if self.error_kind in (AUTH, CONFIG):
             return (
                 "🔴 <b>Курс CryptoCards не обновляется — нужен новый токен</b>\n"
+                f"{self.failures} неудачных проверок подряд. "
                 f"Причина: {_escape(self.error or '')}\n\n"
                 f"{current}\n\n"
                 "Как починить:\n"
                 "1. Откройте кабинет cryptocards.ws в Dolphin и войдите\n"
                 "2. F12 → Application → Local Storage → https://cryptocards.ws\n"
                 "3. Скопируйте значения <b>token</b> и <b>ukey</b>\n"
-                "4. Пришлите боту в личку:\n"
+                "4. Админ присылает боту в личку:\n"
                 "<code>/cctoken ТОКЕН UKEY</code>"
             )
         return (
-            "🟠 <b>Курс CryptoCards не обновляется</b> "
-            f"({self.failures} попыток подряд)\n"
+            "🟠 <b>Курс CryptoCards не обновляется</b>\n"
+            f"{self.failures} неудачных проверок подряд. "
             f"Причина: {_escape(self.error or '')}\n\n"
             f"{current}\n\n"
-            "Подробности: /cc"
+            "Подробности — в личке с ботом: /cc"
         )
 
     def take_alert(self) -> str | None:

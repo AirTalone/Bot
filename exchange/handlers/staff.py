@@ -175,12 +175,13 @@ async def cmd_stats(message: Message, settings: Settings, db: Database) -> None:
 
 @router.message(Command("chatid"))
 async def cmd_chatid(message: Message, settings: Settings) -> None:
-    """Подсказка ID группы для STAFF_CHAT_ID."""
+    """Подсказка ID группы для STAFF_CHAT_ID / INFO_CHAT_ID."""
     if message.from_user is None or not settings.is_support(message.from_user.id):
         return
     await message.answer(
         f"ID этого чата: <code>{message.chat.id}</code>\n"
-        "Впишите его в настройки: <code>STAFF_CHAT_ID=" f"{message.chat.id}</code>",
+        "Рабочая группа заявок: <code>STAFF_CHAT_ID=" f"{message.chat.id}</code>\n"
+        "Чат инфы (алерты курса): <code>INFO_CHAT_ID=" f"{message.chat.id}</code>",
         parse_mode="HTML",
     )
 

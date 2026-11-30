@@ -22,6 +22,7 @@ def _settings(**overrides) -> Settings:
         admin_ids=frozenset({1}),
         support_ids=frozenset({2}),
         staff_chat_id=None,
+        info_chat_id=None,
         support_contact="Georgina771",
         usdt_rate_rub=100.0,
         spread_percent=0.0,
@@ -518,15 +519,21 @@ class CcTrackerTests(unittest.IsolatedAsyncioTestCase):
         alert = t.take_alert()
         self.assertIn("не обновляется", alert or "")
 
-    async def test_auth_error_alerts_at_once_and_repeats_hourly(self) -> None:
+    async def test_auth_error_alerts_after_three_and_repeats_hourly(self) -> None:
         from exchange.rates.cryptocards import AUTH, CcFetchError
 
         auth = CcFetchError(AUTH, "HTTP 401")
-        t = self._tracker([88.0, auth, auth, auth, 88.2])
+        t = self._tracker([88.0, auth, auth, auth, auth, auth, 88.2])
         await t.update()
+        for _ in range(2):
+            self._advance(0.25)  # раз в 15 с
+            await t.update()
+            self.assertIsNone(t.take_alert())  # 1-я и 2-я неудача — тихо
+        self._advance(0.25)
         await t.update()
-        alert = t.take_alert()
+        alert = t.take_alert()  # 3-я подряд — алерт
         self.assertIn("нужен новый токен", alert or "")
+        self.assertIn("3 неудачных проверок подряд", alert or "")
         self.assertIn("/cctoken", alert or "")
         self.assertIn("88.00", alert or "")  # говорит, каким курсом считаем сейчас
 
@@ -560,7 +567,16 @@ class CcTrackerTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(st.rate)
         self.assertEqual(st.error_kind, "config")
         self.assertEqual(self.calls, [])
+        self.assertIsNone(t.take_alert())
+        await t.update()
+        await t.update()
         self.assertIn("/cctoken", t.take_alert() or "")
+
+    async def test_one_request_per_check(self) -> None:
+        t = self._tracker([88.0])
+        await t.update()
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0]["attempts"], 1)
 
     async def test_set_credentials_saved_only_if_works(self) -> None:
         from exchange.rates.cryptocards import AUTH, NETWORK, CcFetchError, CcStore
@@ -615,7 +631,7 @@ class RateServiceCcTests(unittest.IsolatedAsyncioTestCase):
 
         s = _settings(rate_mode="auto", rate_formula="cc", cryptocards_token="tok")
         r = RateService(s)
-        results = [88.48, CcFetchError(AUTH, "HTTP 401")]
+        results = [88.48] + [CcFetchError(AUTH, "HTTP 401")] * 3
 
         async def fetcher(**kw):
             item = results.pop(0)
@@ -642,8 +658,37 @@ class RateServiceCcTests(unittest.IsolatedAsyncioTestCase):
             snap = await r.refresh()  # токен протух
             self.assertEqual(snap.cryptocards, 88.48)  # держим последний курс
             self.assertTrue(any("HTTP 401" in e for e in snap.errors))
-            self.assertEqual(len(alerts), 1)
+            self.assertEqual(alerts, [])  # одна неудача — ещё не алерт
+            await r.refresh()
+            await r.refresh()
+            self.assertEqual(len(alerts), 1)  # третья подряд — алерт
             self.assertIn("/cctoken", alerts[0])
+
+    async def test_slow_rapira_does_not_delay_cc(self) -> None:
+        import time
+        from unittest import mock
+
+        from exchange.rates.service import RateService
+
+        s = _settings(
+            rate_mode="auto", rate_formula="cc", cryptocards_token="tok",
+            rate_refresh_sec=15, rate_timeout_sec=5.0,
+        )
+        r = RateService(s)
+
+        async def fetcher(**kw):
+            return 88.48
+
+        async def slow_rapira(**kw):
+            await asyncio.sleep(60)
+
+        r.cc.fetcher = fetcher
+        with mock.patch("exchange.rates.service.fetch_rapira_usdt_rub", slow_rapira):
+            started = time.monotonic()
+            snap = await r.refresh()
+        self.assertLess(time.monotonic() - started, 7)  # Rapira обрезана по времени
+        self.assertEqual(snap.cryptocards, 88.48)
+        self.assertTrue(any("Rapira" in e for e in snap.errors))
 
 
 class MockReceiptTests(unittest.IsolatedAsyncioTestCase):

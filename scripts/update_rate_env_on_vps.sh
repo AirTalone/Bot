@@ -40,7 +40,9 @@ upsert RATE_MODE auto
 upsert RATE_FORMULA cc
 add_if_missing TARGET_INCOME_PERCENT 1.25
 add_if_missing SUPPORT_CONTACT Georgina771
-upsert RATE_REFRESH_SEC 60
+# Чат инфы для алертов курса CC (пусто — админам в личку). ID — /chatid в том чате
+add_if_missing INFO_CHAT_ID ""
+upsert RATE_REFRESH_SEC 15
 upsert MARKUP_RUB_DEFAULT 1
 upsert CC_EDGE_PERCENT 2
 upsert AMOUNT_TIER_30K 30000

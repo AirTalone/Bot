@@ -70,12 +70,20 @@ async def expire_loop(orders: OrderService, bot: Bot, interval_sec: int = 60) ->
 
 
 async def rates_loop(rates: RateService, interval_sec: int) -> None:
+    """Проверка курса строго раз в interval_sec (по часам, а не «пауза после запроса»)."""
+    interval = max(15, interval_sec)
+    loop = asyncio.get_running_loop()
+    next_run = loop.time() + interval  # первый раз курс уже обновлён при старте
     while True:
+        await asyncio.sleep(max(0.0, next_run - loop.time()))
         try:
             await rates.refresh()
         except Exception:
             logger.exception("rates_loop error")
-        await asyncio.sleep(max(15, interval_sec))
+        next_run += interval
+        if next_run < loop.time():
+            # Проверка заняла дольше интервала — следующую не откладываем в очередь
+            next_run = loop.time()
 
 
 async def main() -> None:
@@ -96,15 +104,25 @@ async def main() -> None:
     rate_service = RateService(settings, cc_store=cc_store)
     bot = Bot(token=settings.bot_token)
 
-    async def alert_admins(text: str) -> None:
-        # Курс CC сломался / починился — пишем всем админам в личку
+    async def cc_alert(text: str) -> None:
+        # Курс CC сломался / починился → чат инфы (INFO_CHAT_ID);
+        # не задан или не получилось — всем админам в личку
+        if settings.info_chat_id is not None:
+            try:
+                await bot.send_message(settings.info_chat_id, text, parse_mode="HTML")
+                return
+            except Exception:
+                logger.exception(
+                    "CC alert to INFO_CHAT_ID=%s failed — шлю админам",
+                    settings.info_chat_id,
+                )
         for admin_id in settings.admin_ids:
             try:
                 await bot.send_message(admin_id, text, parse_mode="HTML")
             except Exception:
                 logger.exception("CC alert to admin %s failed", admin_id)
 
-    rate_service.on_alert = alert_admins
+    rate_service.on_alert = cc_alert
     await rate_service.refresh()
     order_service = OrderService(
         db=db,

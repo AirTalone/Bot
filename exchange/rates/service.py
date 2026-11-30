@@ -117,7 +117,9 @@ class RateService:
             env_ukey=settings.cryptocards_ukey,
             cookie=settings.cryptocards_cookie,
             rate_field=settings.cryptocards_rate_field,
-            timeout_sec=settings.rate_timeout_sec,
+            # Одна проверка = один запрос; ответ ждём не дольше 10 с
+            timeout_sec=min(settings.rate_timeout_sec, 10.0),
+            attempts=1,
             max_age=timedelta(minutes=max(1, settings.cc_max_age_minutes)),
             max_jump_percent=settings.cc_max_jump_percent,
             fallback_hint=f"запасной курс Rapira + {settings.markup_rub_default:g} ₽",
@@ -210,9 +212,23 @@ class RateService:
         rapira: float | None = None
         errors: list[str] = []
 
+        # Rapira и CC — параллельно. Rapira ограничена по времени, чтобы её повторы
+        # не сдвигали проверку CC (раз в RATE_REFRESH_SEC).
+        rapira_budget = max(5.0, min(settings.rate_timeout_sec, settings.rate_refresh_sec - 2))
+        rapira_task = asyncio.create_task(
+            asyncio.wait_for(
+                fetch_rapira_usdt_rub(timeout_sec=min(settings.rate_timeout_sec, 10.0)),
+                timeout=rapira_budget,
+            )
+        )
+        # Трекер сам держит последний хороший курс CC (не старше CC_MAX_AGE_MINUTES)
+        cc_status = await self.cc.update()
+
         try:
-            rapira = await fetch_rapira_usdt_rub(timeout_sec=settings.rate_timeout_sec)
+            rapira = await rapira_task
         except Exception as exc:
+            if isinstance(exc, asyncio.TimeoutError):
+                exc = RuntimeError(f"нет ответа за {rapira_budget:g} с")
             logger.warning("Rapira rate failed: %s", exc)
             errors.append(f"Rapira: {exc}")
             # Не откатываемся на USDT_RATE_RUB=90 — держим последний удачный курс.
@@ -220,8 +236,6 @@ class RateService:
                 rapira = prev.rapira
                 errors.append("Rapira: использован предыдущий курс")
 
-        # Трекер сам держит последний хороший курс CC (не старше CC_MAX_AGE_MINUTES)
-        cc_status = await self.cc.update()
         cc_avg = cc_status.rate
         if cc_status.error:
             if cc_status.rate is not None:
