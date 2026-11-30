@@ -113,6 +113,18 @@ def staff_rate_text(rates, settings) -> str:
     if snap.cryptocards is not None:
         cost = f" · себестоимость {snap.effective_cost:.2f}" if snap.effective_cost else ""
         lines.append(f"🏷 CC: <b>{snap.cryptocards:.2f}</b>{cost}")
+        if snap.cc_updated_at is not None:
+            age = int((snap.updated_at - snap.cc_updated_at).total_seconds() // 60)
+            when = snap.cc_updated_at.astimezone(MOSCOW_TZ).strftime("%H:%M")
+            lines.append(
+                f"     получен в {when}" + (f" · ⚠️ {age} мин назад" if age >= 3 else "")
+            )
+    elif snap.cc_last_rate is not None and snap.cc_last_at is not None:
+        when = snap.cc_last_at.astimezone(MOSCOW_TZ).strftime("%H:%M")
+        lines.append(
+            f"🏷 CC: ⚠️ устарел (последний {snap.cc_last_rate:.2f} в {when}) — "
+            f"курс клиенту по Rapira + {settings.markup_rub_default:g}"
+        )
     else:
         lines.append("🏷 CC: ⚠️ нет курса — курс клиенту по Rapira + "
                      f"{settings.markup_rub_default:g}")

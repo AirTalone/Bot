@@ -61,6 +61,25 @@ review
 
 Параметры: `MARKUP_RUB_DEFAULT`, `CC_EDGE_PERCENT`, `AMOUNT_TIER_*`, `AMOUNT_DISCOUNT_*`, `MIN_MARGIN_PERCENT*`.
 
+## Курс CryptoCards (токен кабинета)
+
+Курс CC бот берёт прямо из личного кабинета cryptocards.ws тем же запросом, что и сама страница.
+Для этого нужен токен из Local Storage кабинета. Он со временем протухает — тогда бот сам пишет админам.
+
+1. Dolphin → кабинет cryptocards.ws → войти
+2. F12 → Application → Local Storage → `https://cryptocards.ws`
+3. Скопировать `token` и `ukey`
+4. Прислать боту в личку: `/cctoken ТОКЕН UKEY`
+
+Бот удалит сообщение с токеном, проверит его в кабинете и сохранит, только если он работает.
+`/cc` — состояние: курс, когда получен, последняя ошибка, откуда токен.
+
+Если курс не получается: последний хороший курс используется ещё `CC_MAX_AGE_MINUTES` (30) минут,
+потом — запасной Rapira + `MARKUP_RUB_DEFAULT`. Резкий скачок (> `CC_MAX_JUMP_PERCENT`, 5%)
+принимается только после второго такого же замера.
+
+Проверка с сервера: `.venv/bin/python scripts/test_cc_auth.py`
+
 ## Быстрый старт
 
 ```bash

@@ -53,12 +53,15 @@ class Settings:
     target_income_percent: float
     rate_refresh_sec: int
     rate_timeout_sec: float
+    # Кабинет CryptoCards: GET /api/account с заголовками x-token / x-ukey.
+    # Токен из .env — запасной: присланный через /cctoken важнее.
     cryptocards_api_url: str
-    cryptocards_authorization: str
     cryptocards_token: str  # Local Storage "token" → заголовок x-token
     cryptocards_ukey: str  # Local Storage "ukey" → заголовок x-ukey
     cryptocards_cookie: str
-    cryptocards_rate_field: str
+    cryptocards_rate_field: str  # поле с курсом: rate или путь data.rate
+    cc_max_age_minutes: int  # последний курс CC старше — не используется
+    cc_max_jump_percent: float  # скачок больше — нужен второй замер
     # Формула spread: клиенту Rapira+markup, CC = закуп (макс. чистый доход = edge)
     cc_edge_percent: float  # макс. чистый доход с CryptoCards, %
     markup_rub_default: float  # черновик курса: Rapira + N ₽
@@ -68,12 +71,6 @@ class Settings:
     amount_discount_40k: float  # −N ₽ к курсу при сумме > 40к
     min_margin_percent: float  # мин. маржа при сумме ≤ 40к
     min_margin_percent_40k: float  # мин. маржа при сумме > 40к
-    # Вторая нога курса: bybit_sber20 (логика CC без логина) | api (кабинет CC)
-    cc_rate_source: str
-    bybit_payment_id: str
-    bybit_side: str
-    bybit_ad_index: int
-    bybit_amount: str
 
     def is_admin(self, tg_id: int) -> bool:
         return tg_id in self.admin_ids
@@ -93,12 +90,12 @@ class Settings:
 
 def load_settings() -> Settings:
     db = os.getenv("DATABASE_PATH", "data/exchange.db").strip()
-    auth = os.getenv("CRYPTOCARDS_AUTHORIZATION", "").strip().strip('"').strip("'")
     token = os.getenv("CRYPTOCARDS_TOKEN", "").strip().strip('"').strip("'")
     ukey = os.getenv("CRYPTOCARDS_UKEY", "").strip().strip('"').strip("'")
+    # Старое имя: CRYPTOCARDS_AUTHORIZATION=Bearer … — тот же токен
+    auth = os.getenv("CRYPTOCARDS_AUTHORIZATION", "").strip().strip('"').strip("'")
     if auth.lower().startswith("authorization:"):
         auth = auth.split(":", 1)[1].strip()
-    # CryptoCards фронт шлёт x-token = localStorage.token (не Authorization Bearer).
     if not token and auth:
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else auth
 
@@ -133,12 +130,13 @@ def load_settings() -> Settings:
         cryptocards_api_url=os.getenv(
             "CRYPTOCARDS_API_URL", "https://cryptocards.ws/api/account"
         ).strip(),
-        cryptocards_authorization=auth,
         cryptocards_token=token,
         cryptocards_ukey=ukey,
         cryptocards_cookie=os.getenv("CRYPTOCARDS_COOKIE", "").strip(),
         cryptocards_rate_field=os.getenv("CRYPTOCARDS_RATE_FIELD", "rate").strip()
         or "rate",
+        cc_max_age_minutes=int(os.getenv("CC_MAX_AGE_MINUTES", "30")),
+        cc_max_jump_percent=float(os.getenv("CC_MAX_JUMP_PERCENT", "5")),
         cc_edge_percent=float(os.getenv("CC_EDGE_PERCENT", "2")),
         markup_rub_default=float(os.getenv("MARKUP_RUB_DEFAULT", "1")),
         amount_tier_30k=float(os.getenv("AMOUNT_TIER_30K", "30000")),
@@ -147,9 +145,4 @@ def load_settings() -> Settings:
         amount_discount_40k=float(os.getenv("AMOUNT_DISCOUNT_40K", "0.3")),
         min_margin_percent=float(os.getenv("MIN_MARGIN_PERCENT", "1")),
         min_margin_percent_40k=float(os.getenv("MIN_MARGIN_PERCENT_40K", "0.5")),
-        cc_rate_source=os.getenv("CC_RATE_SOURCE", "bybit_sber20").strip().lower(),
-        bybit_payment_id=os.getenv("BYBIT_PAYMENT_ID", "585").strip() or "585",
-        bybit_side=os.getenv("BYBIT_SIDE", "1").strip() or "1",
-        bybit_ad_index=int(os.getenv("BYBIT_AD_INDEX", "20")),
-        bybit_amount=os.getenv("BYBIT_AMOUNT", "").strip(),
     )

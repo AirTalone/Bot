@@ -31,7 +31,11 @@ async def admin_home(message: Message, settings: Settings) -> None:
     if message.from_user is None or not _require_admin(settings, message.from_user.id):
         await message.answer("Нет доступа. Добавьте ваш Telegram ID в ADMIN_IDS.")
         return
-    await message.answer("Панель администратора:", reply_markup=admin_home_kb())
+    await message.answer(
+        "Панель администратора:\n"
+        "Курс CryptoCards: /cc · новый токен: /cctoken",
+        reply_markup=admin_home_kb(),
+    )
 
 
 @router.callback_query(F.data.startswith("admin:queue:"))

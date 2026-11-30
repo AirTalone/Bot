@@ -1,6 +1,15 @@
 from aiogram import Dispatcher, F
 
-from exchange.handlers import admin, client, common, fallback, staff, support, wallet
+from exchange.handlers import (
+    admin,
+    cc_admin,
+    client,
+    common,
+    fallback,
+    staff,
+    support,
+    wallet,
+)
 
 
 def setup_routers(dp: Dispatcher) -> None:
@@ -10,6 +19,8 @@ def setup_routers(dp: Dispatcher) -> None:
         module.router.message.filter(F.chat.type == "private")
 
     dp.include_router(staff.router)
+    # /cc и /cctoken — раньше всех: работают в любом состоянии диалога
+    dp.include_router(cc_admin.router)
     dp.include_router(common.router)
     dp.include_router(client.router)
     dp.include_router(wallet.router)

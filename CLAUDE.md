@@ -24,8 +24,7 @@ python -m unittest test_exchange.ClientQuoteTests.test_amount_discounts -v   # s
 
 # Live diagnostics against real rate sources (need network / .env)
 python scripts/smoke_quote.py          # Rapira + CC → computed quote
-python scripts/check_cc_rate.py [--diagnose]   # Bybit P2P / Rapira reachability
-python scripts/test_cc_auth.py         # check CRYPTOCARDS_* creds without printing secrets
+python scripts/test_cc_auth.py         # check the CryptoCards token (from /cctoken or .env) without printing it
 
 python generate_once.py <sbp-url> [out.png]   # standalone SBP QR generator
 ```
@@ -38,7 +37,7 @@ No linter/formatter is configured. Docker: `docker build -t exchange-bot .` — 
 
 ## Architecture
 
-**Wiring (`bot.py`)**: loads `Settings` from env → opens `Database` (orders) and `RateSampleStore` (separate `rate_samples.db` next to the orders DB) → builds receipt checker, `RateService`, `OrderService` → packs them into `AppContext`. `ContextMiddleware` injects `ctx`, `settings`, `orders`, `db`, `rates` into every handler's kwargs — handlers receive dependencies by parameter name. Two background loops run alongside polling: `expire_loop` (60s, expires overdue `awaiting_payment` orders and notifies clients) and `rates_loop` (`RATE_REFRESH_SEC`, min 15s).
+**Wiring (`bot.py`)**: loads `Settings` from env → opens `Database` (orders) and `CcStore` (`cryptocards.json` next to the orders DB) → builds receipt checker, `RateService` (with `on_alert` → DM to every `ADMIN_IDS`), `OrderService` → packs them into `AppContext`. `ContextMiddleware` injects `ctx`, `settings`, `orders`, `db`, `rates` into every handler's kwargs — handlers receive dependencies by parameter name. Two background loops run alongside polling: `expire_loop` (60s, expires overdue `awaiting_payment` orders and notifies clients) and `rates_loop` (`RATE_REFRESH_SEC`, min 15s).
 
 **Layering**:
 - `exchange/statuses.py` — single source of truth for the order state machine: `OrderStatus`, `ALLOWED_TRANSITIONS`, RU labels, and the status sets for support/admin queues and "active client order". Changing flow starts here.
@@ -54,7 +53,15 @@ No linter/formatter is configured. Docker: `docker build -t exchange-bot .` — 
 - Payment deadline: `PAYMENT_TTL_MINUTES` (30) after requisites; support button "⏳ Продлить время оплаты" (`support:extend:<id>` → `OrderService.extend_payment`) sets it to requisites_at + `PAYMENT_TTL_EXTENDED_MINUTES` (60) once (`extra.deadline_extended`). "Оплатить заново" (`support_request_new_payment`) resets the deadline to now + TTL.
 - `exchange/states.py` — FSM states. Storage is `MemoryStorage`, so in-progress dialogs are lost on restart. Admin dispute/cancel reuses `SupportNote` state, whose finishing handler lives in `support.py`.
 
-**Rates (`exchange/rates/`)**: `RateService.refresh()` fetches Rapira (public API, aiohttp with curl `--http1.1` fallback) and the "CryptoCards leg", then stores an immutable `RateSnapshot`. The CC leg depends on `CC_RATE_SOURCE`: `bybit_sber20` (default — N-th Bybit P2P Sberbank ad, sampled into `RateSampleStore` and averaged per Moscow day) or `api` (CryptoCards account API with `x-token`/`x-ukey`). On fetch failure the previous good values are kept rather than falling back to `USDT_RATE_RUB`. Pricing logic is pure functions in `pricing.py`:
+**Rates (`exchange/rates/`)**: `RateService.refresh()` fetches Rapira (public API, aiohttp with curl `--http1.1` fallback) and the CryptoCards rate, then stores an immutable `RateSnapshot`. If Rapira fails, the previous good Rapira value is kept rather than falling back to `USDT_RATE_RUB`.
+
+**CryptoCards rate (`exchange/rates/cryptocards.py`)** — the only CC source (the old Bybit P2P proxy was removed: Bybit returns no ads). The bot repeats the cabinet page's own request `GET CRYPTOCARDS_API_URL` with headers `x-token`/`x-ukey` (Local Storage `token`/`ukey`) and reads `CRYPTOCARDS_RATE_FIELD` (field name searched at any depth, or a dotted path `data.rate`).
+- `interpret_response()` is a pure function that classifies every failure as `CcFetchError.kind`: `auth` (401/403, login page, `success:false`, auth words), `network` (timeouts, 5xx, 429 — retried 3× inside `fetch_cryptocards_rate`), `format`, `config` (no token), `sanity` (rate outside 30–300 or an unconfirmed jump). Format errors list response keys, never values (the account response holds personal data).
+- `CcRateTracker` (`RateService.cc`) owns the CC state: the last good rate is used for `CC_MAX_AGE_MINUTES` (30) after it was received, then `snapshot.cryptocards=None` → pricing falls back to Rapira + markup. A jump > `CC_MAX_JUMP_PERCENT` (5%) vs the last good rate is accepted only when the next reading confirms it (within 1%). It builds admin alerts (`take_alert()`): `auth`/`config` immediately, other kinds after 3 failures in a row, repeated at most hourly, plus a recovery message.
+- Token priority: one sent via `/cctoken` (stored in `CcStore`, `data/cryptocards.json`, chmod 600, also persists the last good rate across restarts) beats `CRYPTOCARDS_TOKEN`/`CRYPTOCARDS_UKEY` from env. `set_credentials()` verifies the token with a live request and saves only if it works (or if the cabinet is unreachable — then it saves with a warning). Without a ukey argument the previous ukey is kept.
+- Admin commands live in `handlers/cc_admin.py` (router registered right after `staff`, before every stateful router, so they work in any FSM state): `/cctoken TOKEN UKEY` (deletes the message, private chat only), `/cc` (status, masked token).
+
+Pricing logic is pure functions in `pricing.py`:
 - Business model: the operator takes payout orders on CryptoCards; for each RUB payout CC credits USDT at the CC rate **plus `CC_EDGE_PERCENT` (2%) income on top**, so the real cost of 1 USDT is `cost = CC / (1 + edge%)` (`effective_cc_cost`). "Margin" in code == the operator's income %.
 - `cc` formula (default, `RATE_FORMULA=cc`): client rate = `cost × (1 + TARGET_INCOME_PERCENT/100)` − amount discount (>30k / >40k tiers). Income 2% → client rate == CC rate. No CC rate at all → fallback Rapira + `MARKUP_RUB_DEFAULT` (quote formula `rapira+…`, `margin_ok=None`, staff card warns). `income_percent` is stored in `extra`.
 - `spread` formula (old): client rate = Rapira + `MARKUP_RUB_DEFAULT` − amount discount; CC only for margin. Margin is checked against `MIN_MARGIN_PERCENT` (≤40k) / `MIN_MARGIN_PERCENT_40K`. Low margin does not block order creation — it only sets `margin_ok=False`, which changes support's buttons/warnings.

@@ -26,8 +26,7 @@ from exchange.context import AppContext, ContextMiddleware
 from exchange.db import Database
 from exchange.handlers import setup_routers
 from exchange.rates import RateService
-from exchange.rates.samples import RateSampleStore
-from exchange.rates.service import default_samples_path
+from exchange.rates.cryptocards import CcStore, default_cc_store_path
 from exchange.payment_timer import setup_payment_timer
 from exchange.receipt import build_receipt_checker
 from exchange.screen import setup_screen
@@ -91,10 +90,21 @@ async def main() -> None:
 
     db = Database(settings.database_path)
     await db.connect()
-    samples = RateSampleStore(default_samples_path(settings.database_path))
-    await samples.connect()
     receipt_checker = build_receipt_checker(settings)
-    rate_service = RateService(settings, samples=samples)
+    # Токен из /cctoken и последний хороший курс CC — data/cryptocards.json
+    cc_store = CcStore(default_cc_store_path(settings.database_path))
+    rate_service = RateService(settings, cc_store=cc_store)
+    bot = Bot(token=settings.bot_token)
+
+    async def alert_admins(text: str) -> None:
+        # Курс CC сломался / починился — пишем всем админам в личку
+        for admin_id in settings.admin_ids:
+            try:
+                await bot.send_message(admin_id, text, parse_mode="HTML")
+            except Exception:
+                logger.exception("CC alert to admin %s failed", admin_id)
+
+    rate_service.on_alert = alert_admins
     await rate_service.refresh()
     order_service = OrderService(
         db=db,
@@ -102,7 +112,6 @@ async def main() -> None:
         receipt_checker=receipt_checker,
         rates=rate_service,
     )
-    bot = Bot(token=settings.bot_token)
 
     # Панель сотрудников в рабочей группе: карточка заявки обновляется
     # после каждого изменения заявки
@@ -172,7 +181,6 @@ async def main() -> None:
         expire_task.cancel()
         rates_task.cancel()
         timer_task.cancel()
-        await samples.close()
         await db.close()
 
 

@@ -40,11 +40,12 @@ def _settings(**overrides) -> Settings:
         rate_refresh_sec=60,
         rate_timeout_sec=5.0,
         cryptocards_api_url="https://cryptocards.ws/api/account",
-        cryptocards_authorization="",
         cryptocards_token="",
         cryptocards_ukey="",
         cryptocards_cookie="",
         cryptocards_rate_field="rate",
+        cc_max_age_minutes=30,
+        cc_max_jump_percent=5.0,
         cc_edge_percent=2.0,
         markup_rub_default=1.0,
         amount_tier_30k=30_000.0,
@@ -53,11 +54,6 @@ def _settings(**overrides) -> Settings:
         amount_discount_40k=0.3,
         min_margin_percent=1.0,
         min_margin_percent_40k=0.5,
-        cc_rate_source="bybit_sber20",
-        bybit_payment_id="585",
-        bybit_side="1",
-        bybit_ad_index=20,
-        bybit_amount="",
     )
     base.update(overrides)
     return Settings(**base)
@@ -393,7 +389,7 @@ class StaffRateTextTests(unittest.TestCase):
             formula="cc", income_percent=1.25,
         )
         r._snapshot = RateSnapshot(
-            rapira=86.23, cryptocards=88.48, bybit_nth=None, base=88.48,
+            rapira=86.23, cryptocards=88.48, base=88.48,
             client=q.suggested_rate, formula=q.formula, mode="auto",
             updated_at=utcnow(), effective_cost=q.effective_cost,
             expected_margin_percent=q.margin_percent,
@@ -405,22 +401,249 @@ class StaffRateTextTests(unittest.TestCase):
         self.assertIn("свыше 30к → 87.63", text)
 
 
-class RateSampleTests(unittest.IsolatedAsyncioTestCase):
-    async def test_day_average(self) -> None:
-        from exchange.rates.samples import RateSampleStore
+class CryptoCardsParseTests(unittest.TestCase):
+    def test_rate_field_variants(self) -> None:
+        from exchange.rates.cryptocards import parse_rate
+
+        self.assertEqual(parse_rate({"rate": 88.46}), 88.46)
+        self.assertEqual(parse_rate({"rate": "88,46"}), 88.46)
+        self.assertEqual(parse_rate({"data": {"user": {"rate": "87.5"}}}), 87.5)
+        self.assertEqual(parse_rate({"data": {"rate": 87.1}}, "data.rate"), 87.1)
+        self.assertEqual(parse_rate({"rates": [{"value": 86}]}, "rates.0.value"), 86.0)
+        self.assertIsNone(parse_rate({"balance": 10}))
+        # Верхний уровень важнее вложенного
+        self.assertEqual(parse_rate({"x": {"rate": 1}, "rate": 90}), 90.0)
+
+    def test_interpret_response_kinds(self) -> None:
+        from exchange.rates.cryptocards import (
+            AUTH, FORMAT, NETWORK, SANITY, CcFetchError, interpret_response,
+        )
+
+        self.assertEqual(interpret_response(200, '{"rate": 88.4}'), 88.4)
+        cases = [
+            (401, "{}", AUTH),
+            (403, "", AUTH),
+            (502, "bad gateway", NETWORK),
+            (429, "", NETWORK),
+            (200, '{"success": false, "message": "Unauthorized"}', AUTH),
+            (200, '{"success": false}', AUTH),
+            (200, "<html><form>Login</form></html>", AUTH),
+            (200, "<html>hello</html>", FORMAT),
+            (200, "not json", FORMAT),
+            (200, '{"balance": 5, "email": "x"}', FORMAT),
+            (200, '{"rate": 5}', SANITY),
+            (200, '{"rate": 5000}', SANITY),
+        ]
+        for status, text, kind in cases:
+            with self.assertRaises(CcFetchError, msg=(status, text)) as ctx:
+                interpret_response(status, text)
+            self.assertEqual(ctx.exception.kind, kind, (status, text))
+
+    def test_format_error_lists_keys_not_values(self) -> None:
+        from exchange.rates.cryptocards import CcFetchError, interpret_response
+
+        with self.assertRaises(CcFetchError) as ctx:
+            interpret_response(200, '{"balance": 5, "email": "secret@x.ru"}')
+        self.assertIn("email", str(ctx.exception))
+        self.assertNotIn("secret@x.ru", str(ctx.exception))
+
+    def test_normalize_and_mask_secret(self) -> None:
+        from exchange.rates.cryptocards import mask_secret, normalize_secret
+
+        self.assertEqual(normalize_secret('"abc123"'), "abc123")
+        self.assertEqual(normalize_secret("Bearer abc123"), "abc123")
+        self.assertEqual(normalize_secret("token: abc123", prefix="token"), "abc123")
+        self.assertEqual(normalize_secret('{"token": "abc123"}'), "abc123")
+        masked = mask_secret("abcdefghijklmnop")
+        self.assertNotIn("efghijkl", masked)
+        self.assertTrue(masked.startswith("abcd"))
+
+
+class CcTrackerTests(unittest.IsolatedAsyncioTestCase):
+    def _tracker(self, results, *, env_token="tok", store=None):
+        from datetime import datetime, timedelta, timezone
+
+        from exchange.rates.cryptocards import CcRateTracker
+
+        self.now = datetime(2026, 11, 30, 9, 0, tzinfo=timezone.utc)
+        self.calls = []
+        queue = list(results)
+
+        async def fetcher(**kw):
+            self.calls.append(kw)
+            item = queue.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        return CcRateTracker(
+            api_url="https://cc/api",
+            env_token=env_token,
+            env_ukey="uk",
+            max_age=timedelta(minutes=30),
+            max_jump_percent=5.0,
+            fetcher=fetcher,
+            store=store,
+            clock=lambda: self.now,
+        )
+
+    def _advance(self, minutes: float) -> None:
+        from datetime import timedelta
+
+        self.now += timedelta(minutes=minutes)
+
+    async def test_keeps_last_rate_until_max_age_then_drops(self) -> None:
+        from exchange.rates.cryptocards import NETWORK, CcFetchError
+
+        net = CcFetchError(NETWORK, "timeout")
+        t = self._tracker([88.0, net, net, net])
+        st = await t.update()
+        self.assertEqual(st.rate, 88.0)
+        self.assertEqual(self.calls[0]["token"], "tok")
+        self.assertEqual(self.calls[0]["ukey"], "uk")
+
+        self._advance(10)
+        st = await t.update()
+        self.assertEqual(st.rate, 88.0)  # последний хороший ещё годен
+        self.assertEqual(st.failures, 1)
+        self.assertIsNone(t.take_alert())  # одна сетевая ошибка — не тревожим
+
+        self._advance(10)
+        await t.update()
+        self._advance(15)  # 35 мин с последнего курса
+        st = await t.update()
+        self.assertIsNone(st.rate)
+        self.assertTrue(st.stale)
+        self.assertEqual(st.last_rate, 88.0)
+        alert = t.take_alert()
+        self.assertIn("не обновляется", alert or "")
+
+    async def test_auth_error_alerts_at_once_and_repeats_hourly(self) -> None:
+        from exchange.rates.cryptocards import AUTH, CcFetchError
+
+        auth = CcFetchError(AUTH, "HTTP 401")
+        t = self._tracker([88.0, auth, auth, auth, 88.2])
+        await t.update()
+        await t.update()
+        alert = t.take_alert()
+        self.assertIn("нужен новый токен", alert or "")
+        self.assertIn("/cctoken", alert or "")
+        self.assertIn("88.00", alert or "")  # говорит, каким курсом считаем сейчас
+
+        self._advance(5)
+        await t.update()
+        self.assertIsNone(t.take_alert())  # не спамим
+
+        self._advance(61)
+        await t.update()
+        self.assertIn("нужен новый токен", t.take_alert() or "")
+
+        await t.update()  # починился
+        self.assertIn("снова обновляется", t.take_alert() or "")
+        self.assertIsNone(t.status().error)
+
+    async def test_jump_needs_confirmation(self) -> None:
+        t = self._tracker([88.0, 99.0, 88.3, 99.0, 99.2])
+        await t.update()
+        st = await t.update()  # +12.5% — не верим с первого раза
+        self.assertEqual(st.rate, 88.0)
+        self.assertIn("скачок", st.error or "")
+        st = await t.update()  # обычный курс — скачок забыт
+        self.assertEqual(st.rate, 88.3)
+        await t.update()  # снова 99 — ждём подтверждения
+        st = await t.update()  # 99.2 подтверждает
+        self.assertEqual(st.rate, 99.2)
+
+    async def test_no_token_is_config_error(self) -> None:
+        t = self._tracker([], env_token="")
+        st = await t.update()
+        self.assertIsNone(st.rate)
+        self.assertEqual(st.error_kind, "config")
+        self.assertEqual(self.calls, [])
+        self.assertIn("/cctoken", t.take_alert() or "")
+
+    async def test_set_credentials_saved_only_if_works(self) -> None:
+        from exchange.rates.cryptocards import AUTH, NETWORK, CcFetchError, CcStore
 
         tmp = tempfile.TemporaryDirectory()
-        store = RateSampleStore(Path(tmp.name) / "samples.db")
-        await store.connect()
-        try:
-            await store.add_sample(source="bybit_sber20", price=86.0)
-            await store.add_sample(source="bybit_sber20", price=88.0)
-            avg, count = await store.day_average("bybit_sber20")
-            self.assertEqual(count, 2)
-            self.assertAlmostEqual(avg or 0.0, 87.0)
-        finally:
-            await store.close()
-            tmp.cleanup()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "cryptocards.json"
+        store = CcStore(path)
+        t = self._tracker(
+            [CcFetchError(AUTH, "HTTP 401"), 87.9, CcFetchError(NETWORK, "timeout")],
+            store=store,
+        )
+
+        saved, text = await t.set_credentials("bad", "uk1", by=1)
+        self.assertFalse(saved)
+        self.assertIn("не сохранён", text)
+        self.assertEqual(t.credentials(), ("tok", "uk", "env"))
+
+        saved, text = await t.set_credentials('"good"', "uk2", by=1)
+        self.assertTrue(saved)
+        self.assertIn("87.90", text)
+        self.assertEqual(t.credentials(), ("good", "uk2", "bot"))
+        self.assertEqual(t.status().rate, 87.9)
+
+        # Без ukey — остаётся прежний; сеть лежит — токен всё равно сохраняем
+        saved, text = await t.set_credentials("newer", None, by=1)
+        self.assertTrue(saved)
+        self.assertIn("проверить не удалось", text)
+        self.assertEqual(t.credentials(), ("newer", "uk2", "bot"))
+
+        # Всё пережило перезапуск: токен и последний курс читаются из файла
+        again = CcStore(path)
+        self.assertEqual((again.token, again.ukey), ("newer", "uk2"))
+        self.assertEqual(again.last_rate, 87.9)
+        self.assertIsNotNone(again.last_rate_at)
+
+    async def test_status_text_hides_token(self) -> None:
+        t = self._tracker([88.0], env_token="supersecrettoken123")
+        await t.update()
+        text = t.status_text()
+        self.assertIn("88.00", text)
+        self.assertIn("из .env", text)
+        self.assertNotIn("supersecrettoken123", text)
+
+
+class RateServiceCcTests(unittest.IsolatedAsyncioTestCase):
+    async def test_refresh_uses_cc_and_alerts(self) -> None:
+        from unittest import mock
+
+        from exchange.rates.cryptocards import AUTH, CcFetchError
+        from exchange.rates.service import RateService
+
+        s = _settings(rate_mode="auto", rate_formula="cc", cryptocards_token="tok")
+        r = RateService(s)
+        results = [88.48, CcFetchError(AUTH, "HTTP 401")]
+
+        async def fetcher(**kw):
+            item = results.pop(0)
+            if isinstance(item, Exception):
+                raise item
+            return item
+
+        r.cc.fetcher = fetcher
+        alerts: list[str] = []
+
+        async def on_alert(text: str) -> None:
+            alerts.append(text)
+
+        r.on_alert = on_alert
+        with mock.patch(
+            "exchange.rates.service.fetch_rapira_usdt_rub",
+            mock.AsyncMock(return_value=86.23),
+        ):
+            snap = await r.refresh()
+            self.assertEqual(snap.cryptocards, 88.48)
+            self.assertAlmostEqual(snap.client, 87.83, places=2)
+            self.assertEqual(alerts, [])
+
+            snap = await r.refresh()  # токен протух
+            self.assertEqual(snap.cryptocards, 88.48)  # держим последний курс
+            self.assertTrue(any("HTTP 401" in e for e in snap.errors))
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("/cctoken", alerts[0])
 
 
 class MockReceiptTests(unittest.IsolatedAsyncioTestCase):

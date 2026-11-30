@@ -1,9 +1,17 @@
 #!/usr/bin/env python3
-"""Проверка CRYPTOCARDS_* из .env без печати секрета."""
+"""
+Проверка токена CryptoCards без печати секрета.
+
+  python scripts/test_cc_auth.py
+
+Берёт токен так же, как бот: сначала присланный через /cctoken
+(data/cryptocards.json), потом CRYPTOCARDS_TOKEN / CRYPTOCARDS_UKEY из .env.
+"""
 
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from pathlib import Path
 
@@ -11,48 +19,58 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
-load_dotenv(ROOT / ".env")
+load_dotenv(ROOT / os.getenv("ENV_FILE", ".env"), encoding="utf-8-sig")
 
 from exchange.config import load_settings  # noqa: E402
-from exchange.rates.sources import fetch_cryptocards_rate  # noqa: E402
+from exchange.rates.cryptocards import (  # noqa: E402
+    CcFetchError,
+    CcStore,
+    default_cc_store_path,
+    fetch_cryptocards_rate,
+    mask_secret,
+    normalize_secret,
+)
 
 
-def _describe_secret(value: str, label: str) -> None:
-    raw = (value or "").strip()
-    if not raw:
-        print(f"{label}: нет")
-        return
-    print(f"{label}: да · длина={len(raw)} · начинается с={raw[:6]!r}...")
-
-
-async def main() -> None:
+async def main() -> int:
     settings = load_settings()
-    print("URL:", settings.cryptocards_api_url)
-    print("CC_RATE_SOURCE:", settings.cc_rate_source)
-    _describe_secret(settings.cryptocards_token, "x-token (CRYPTOCARDS_TOKEN)")
-    _describe_secret(settings.cryptocards_ukey, "x-ukey (CRYPTOCARDS_UKEY)")
-    _describe_secret(settings.cryptocards_authorization, "Authorization (legacy)")
-    _describe_secret(settings.cryptocards_cookie, "Cookie")
+    store = CcStore(ROOT / default_cc_store_path(settings.database_path))
+    if store.token:
+        token, ukey, source = store.token, store.ukey, f"/cctoken ({store.path})"
+    else:
+        token = normalize_secret(settings.cryptocards_token, prefix="token")
+        ukey = normalize_secret(settings.cryptocards_ukey, prefix="ukey")
+        source = ".env"
+
+    print("URL:        ", settings.cryptocards_api_url)
+    print("Поле курса: ", settings.cryptocards_rate_field)
+    print("Токен из:   ", source)
+    print("token:      ", mask_secret(token))
+    print("ukey:       ", mask_secret(ukey))
+    if store.last_rate is not None:
+        print(f"Последний хороший курс: {store.last_rate:.4f} ({store.last_rate_at})")
+
     try:
         rate = await fetch_cryptocards_rate(
             api_url=settings.cryptocards_api_url,
-            authorization=settings.cryptocards_authorization,
-            token=settings.cryptocards_token,
-            ukey=settings.cryptocards_ukey,
+            token=token,
+            ukey=ukey,
             cookie=settings.cryptocards_cookie,
             rate_field=settings.cryptocards_rate_field,
+            timeout_sec=settings.rate_timeout_sec,
         )
-        print(f"OK CryptoCards rate = {rate:.4f}")
-    except Exception as exc:
-        print("FAIL:", exc)
-        print(
-            "Нужно в Dolphin → F12 → Application → Local Storage:\n"
-            "  token  → CRYPTOCARDS_TOKEN=...\n"
-            "  ukey   → CRYPTOCARDS_UKEY=...\n"
-            "Без слова Bearer. Это не Authorization."
-        )
-        raise SystemExit(1)
+    except CcFetchError as exc:
+        print(f"\nFAIL [{exc.kind}]: {exc}")
+        if exc.kind in ("auth", "config"):
+            print(
+                "\nНужен новый токен: Dolphin → кабинет cryptocards.ws → F12 → "
+                "Application → Local Storage → token и ukey.\n"
+                "Проще всего прислать боту: /cctoken ТОКЕН UKEY"
+            )
+        return 1
+    print(f"\nOK  курс CryptoCards = {rate:.4f}")
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(asyncio.run(main()))

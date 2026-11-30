@@ -28,7 +28,12 @@ async def main() -> int:
     _load_dotenv()
     from exchange.config import load_settings
     from exchange.rates.pricing import compute_client_quote
-    from exchange.rates.sources import fetch_cryptocards_rate, fetch_rapira_usdt_rub
+    from exchange.rates.cryptocards import (
+        CcStore,
+        default_cc_store_path,
+        fetch_cryptocards_rate,
+    )
+    from exchange.rates.sources import fetch_rapira_usdt_rub
 
     settings = load_settings()
     rapira = None
@@ -41,13 +46,16 @@ async def main() -> int:
         rapira = settings.usdt_rate_rub
 
     cc = None
-    if settings.cryptocards_token or settings.cryptocards_authorization:
+    # Как в боте: токен из /cctoken важнее, чем из .env
+    store = CcStore(ROOT / default_cc_store_path(settings.database_path))
+    token = store.token or settings.cryptocards_token
+    ukey = store.ukey if store.token else settings.cryptocards_ukey
+    if token:
         try:
             cc = await fetch_cryptocards_rate(
                 api_url=settings.cryptocards_api_url,
-                authorization=settings.cryptocards_authorization,
-                token=settings.cryptocards_token,
-                ukey=settings.cryptocards_ukey,
+                token=token,
+                ukey=ukey,
                 cookie=settings.cryptocards_cookie,
                 rate_field=settings.cryptocards_rate_field,
                 timeout_sec=settings.rate_timeout_sec,
