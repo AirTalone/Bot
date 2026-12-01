@@ -33,7 +33,9 @@ from exchange.payment_reminders import send_payment_reminders
 from exchange.payment_timer import setup_payment_timer
 from exchange.receipt import build_receipt_checker
 from exchange.receipt.factory import set_alert_handler
+from exchange.notify import Notifier
 from exchange.premium_emoji import setup_premium_emoji
+from exchange.team import TEAM
 from exchange.screen import setup_screen
 from exchange.services import OrderService
 from exchange.staff_card import stale_cancel_alert, stale_hold_alert
@@ -131,34 +133,23 @@ async def main() -> None:
             "Не задан BOT_TOKEN.\n"
             "Создайте бота у @BotFather и пропишите токен в .env"
         )
-    if not settings.admin_ids:
-        logger.warning("ADMIN_IDS пуст — выплачивать USDT через /admin будет некому")
-
     db = Database(settings.database_path)
     await db.connect()
+    # Админы и саппорты, добавленные главным админом через /team
+    TEAM.load(await db.list_team())
+    if not settings.all_admin_ids():
+        logger.warning("Нет ни одного админа — выплачивать USDT через /admin будет некому")
+    if not settings.owner_ids:
+        logger.warning("OWNER_IDS пуст — управлять командой через /team будет некому")
     receipt_checker = build_receipt_checker(settings)
     # Токен из /cctoken и последний хороший курс CC — data/cryptocards.json
     cc_store = CcStore(default_cc_store_path(settings.database_path))
     rate_service = RateService(settings, cc_store=cc_store)
     bot = Bot(token=settings.bot_token)
 
-    async def send_info(text: str) -> None:
-        # Алерты (курс CC, заявки по таймеру) → чат инфы (INFO_CHAT_ID);
-        # не задан или не получилось — всем админам в личку
-        if settings.info_chat_id is not None:
-            try:
-                await bot.send_message(settings.info_chat_id, text, parse_mode="HTML")
-                return
-            except Exception:
-                logger.exception(
-                    "Alert to INFO_CHAT_ID=%s failed — шлю админам",
-                    settings.info_chat_id,
-                )
-        for admin_id in settings.admin_ids:
-            try:
-                await bot.send_message(admin_id, text, parse_mode="HTML")
-            except Exception:
-                logger.exception("Alert to admin %s failed", admin_id)
+    # Алерты → чат инфы (+ копия в канал главного админа); команда → главному админу
+    notifier = Notifier(bot, settings)
+    send_info = notifier.info
 
     rate_service.on_alert = send_info
     # Алерты проверки чеков (кончился баланс FraudEx, неверный ключ) — туда же
@@ -189,7 +180,7 @@ async def main() -> None:
 
     ctx = AppContext(
         settings=settings, db=db, orders=order_service, rates=rate_service,
-        panel=panel,
+        panel=panel, notify=notifier,
     )
 
     # Ввод сотрудника в теме группы — своё состояние для каждой темы

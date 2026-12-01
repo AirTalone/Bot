@@ -604,7 +604,7 @@ async def support_approve(
 
     # Без рабочей группы — сообщаем админам в личку
     if not panel.enabled:
-        for admin_id in settings.admin_ids:
+        for admin_id in settings.all_admin_ids():
             try:
                 await bot.send_message(
                     admin_id,

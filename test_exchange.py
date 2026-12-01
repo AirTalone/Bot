@@ -22,8 +22,10 @@ def _settings(**overrides) -> Settings:
     base = dict(
         bot_token="test",
         database_path=Path(":memory:"),
+        owner_ids=frozenset(),
         admin_ids=frozenset({1}),
         support_ids=frozenset({2}),
+        owner_chat_id=None,
         staff_chat_id=None,
         staff_topic_mode="order",
         info_chat_id=None,
@@ -3143,6 +3145,169 @@ class PremiumEmojiTests(unittest.IsolatedAsyncioTestCase):
         await bot2.send_message(1, "🎉 просто текст")
         self.assertEqual(sent[-1], "🎉 просто текст")
 
+
+class TeamTests(unittest.IsolatedAsyncioTestCase):
+    """/team: главный админ добавляет и убирает админов и саппортов прямо в боте."""
+
+    OWNER = 5
+    GROUP = -100500
+    OWNER_CHAT = -200
+
+    async def asyncSetUp(self) -> None:
+        from datetime import datetime, timezone
+
+        from aiogram import Bot, Dispatcher
+        from aiogram.client.session.base import BaseSession
+        from aiogram.exceptions import TelegramBadRequest
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.fsm.strategy import FSMStrategy
+        from aiogram.methods import CreateChatInviteLink, GetChat, GetMe, SendMessage
+        from aiogram.types import Chat, ChatInviteLink, Message, User
+
+        from exchange.context import AppContext, ContextMiddleware
+        from exchange.handlers import setup_routers
+        from exchange.notify import Notifier
+        from exchange.rates import RateService
+        from exchange.staff_panel import StaffPanel
+        from exchange.team import TEAM
+
+        TEAM.clear()
+        calls = self.calls = []
+
+        class FakeSession(BaseSession):
+            async def make_request(self, bot, method, timeout=None):
+                calls.append(method)
+                now = datetime.now(timezone.utc)
+                if isinstance(method, SendMessage):
+                    return Message(message_id=len(calls), date=now,
+                                   chat=Chat(id=method.chat_id, type="private"), text=method.text)
+                if isinstance(method, CreateChatInviteLink):
+                    return ChatInviteLink(invite_link="https://t.me/+abc", creator=User(
+                        id=999, is_bot=True, first_name="bot"), creates_join_request=False,
+                        is_primary=False, is_revoked=False)
+                if isinstance(method, GetChat):
+                    raise TelegramBadRequest(method=method, message="chat not found")
+                if isinstance(method, GetMe):
+                    return User(id=999, is_bot=True, first_name="bot", username="testbot")
+                return True
+
+            async def stream_content(self, *a, **kw):
+                yield b""
+
+            async def close(self):
+                pass
+
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.settings = _settings(
+            database_path=db_path, owner_ids=frozenset({self.OWNER}),
+            staff_chat_id=self.GROUP, owner_chat_id=self.OWNER_CHAT,
+        )
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.bot = Bot("123:abc", session=FakeSession())
+        panel = StaffPanel(self.bot, self.settings, self.db)
+        orders = OrderService(db=self.db, settings=self.settings, receipt_checker=MockReceiptChecker())
+        ctx = AppContext(settings=self.settings, db=self.db, orders=orders,
+                         rates=RateService(self.settings), panel=panel,
+                         notify=Notifier(self.bot, self.settings))
+        self.dp = Dispatcher(storage=MemoryStorage(), fsm_strategy=FSMStrategy.USER_IN_TOPIC)
+        self.dp.update.middleware(ContextMiddleware(ctx))
+        setup_routers(self.dp)
+        self.upd = 0
+
+    async def asyncTearDown(self) -> None:
+        from exchange.team import TEAM
+
+        TEAM.clear()
+        for router in list(self.dp.sub_routers):
+            router._parent_router = None
+        self.dp.sub_routers.clear()
+        await self.db.close()
+        self.tmp.cleanup()
+
+    async def _feed(self, user_id: int, *, data: str | None = None, text: str | None = None):
+        from datetime import datetime, timezone
+
+        from aiogram.types import CallbackQuery, Chat, Message, MessageEntity, Update, User
+
+        self.upd += 1
+        user = User(id=user_id, is_bot=False, first_name=f"U{user_id}", username=f"u{user_id}")
+        chat = Chat(id=user_id, type="private")
+        now = datetime.now(timezone.utc)
+        if data is not None:
+            m = Message(message_id=500 + self.upd, date=now, chat=chat, text="x")
+            update = Update(update_id=self.upd, callback_query=CallbackQuery(
+                id=str(self.upd), from_user=user, chat_instance="x", message=m, data=data))
+        else:
+            ents = [MessageEntity(type="bot_command", offset=0, length=len(text.split()[0]))] \
+                if text.startswith("/") else None
+            update = Update(update_id=self.upd, message=Message(
+                message_id=600 + self.upd, date=now, chat=chat, from_user=user,
+                text=text, entities=ents))
+        await self.dp.feed_update(self.bot, update)
+
+    def _sent(self, chat_id=None):
+        from aiogram.methods import SendMessage
+
+        return [m for m in self.calls if isinstance(m, SendMessage)
+                and (chat_id is None or m.chat_id == chat_id)]
+
+    async def test_owner_adds_and_removes_support(self) -> None:
+        from aiogram.methods import BanChatMember, CreateChatInviteLink
+        from exchange.team import TEAM
+
+        # Не главный админ — /team молчит
+        await self._feed(1, text="/team")
+        self.assertEqual(self._sent(1), [])
+
+        await self._feed(self.OWNER, text="/team")
+        self.assertIn("Команда", self._sent(self.OWNER)[-1].text)
+
+        # ➕ Саппорт → ID числом
+        await self._feed(self.OWNER, data="team:add:support")
+        self.assertIn("Новый саппорт", self._sent(self.OWNER)[-1].text)
+        self.assertFalse(self.settings.is_support(777))
+        await self._feed(self.OWNER, text="777")
+        self.assertTrue(self.settings.is_support(777))
+        self.assertFalse(self.settings.is_admin(777))
+        self.assertEqual([m.role for m in await self.db.list_team()], ["support"])
+        self.assertTrue(any(isinstance(m, CreateChatInviteLink) and m.member_limit == 1
+                            for m in self.calls))
+        self.assertIn("Вас добавили в команду", self._sent(777)[-1].text)
+        self.assertIn("https://t.me/+abc", self._sent(777)[-1].text)
+        self.assertIn("добавил в команду", self._sent(self.OWNER_CHAT)[-1].text)
+        self.assertIn(777, self.settings.all_staff_ids())
+
+        # ✖️ Убрать → подтверждение → роль снята, удалён из рабочей группы
+        await self._feed(self.OWNER, data="team:rm:777")
+        await self._feed(self.OWNER, data="team:rmok:777")
+        self.assertFalse(self.settings.is_support(777))
+        self.assertIsNone(TEAM.get(777))
+        self.assertEqual(await self.db.list_team(), [])
+        self.assertTrue(any(isinstance(m, BanChatMember) and m.chat_id == self.GROUP
+                            and m.user_id == 777 for m in self.calls))
+        self.assertIn("убрал из команды", self._sent(self.OWNER_CHAT)[-1].text)
+
+    async def test_admin_role_stats_and_myid(self) -> None:
+        await self._feed(self.OWNER, data="team:add:admin")
+        await self._feed(self.OWNER, text="888")
+        self.assertTrue(self.settings.is_admin(888))
+        self.assertIn(888, self.settings.all_admin_ids())
+
+        # /stats — только админы: саппорт (2) не видит, админ из бота (888) видит
+        await self._feed(2, text="/stats")
+        self.assertEqual(self._sent(2), [])
+        await self._feed(888, text="/stats")
+        self.assertTrue(self._sent(888))
+
+        # Главного админа и сотрудников из .env через бота не меняют
+        await self._feed(self.OWNER, data="team:add:support")
+        await self._feed(self.OWNER, text="2")
+        self.assertIn("настройках сервера", self._sent(self.OWNER)[-1].text)
+
+        await self._feed(42, text="/myid")
+        self.assertIn("<code>42</code>", self._sent(42)[-1].text)
 
 if __name__ == "__main__":
     unittest.main()

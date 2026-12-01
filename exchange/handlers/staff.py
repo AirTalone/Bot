@@ -285,7 +285,8 @@ async def cmd_trusted(message: Message, settings: Settings, db: Database) -> Non
 
 @router.message(Command("stats"))
 async def cmd_stats(message: Message, settings: Settings, db: Database) -> None:
-    if message.from_user is None or not settings.is_support(message.from_user.id):
+    # Обороты и доходы — только главный админ и админы
+    if message.from_user is None or not settings.is_admin(message.from_user.id):
         return
     await message.answer(await build_stats_text(db), parse_mode="HTML")
 

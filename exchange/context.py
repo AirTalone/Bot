@@ -8,6 +8,7 @@ from aiogram.types import TelegramObject
 
 from exchange.config import Settings
 from exchange.db import Database
+from exchange.notify import Notifier
 from exchange.rates import RateService
 from exchange.services import OrderService
 from exchange.staff_panel import StaffPanel
@@ -20,6 +21,8 @@ class AppContext:
     orders: OrderService
     rates: RateService
     panel: StaffPanel
+    # Служебные оповещения (чат инфы / канал главного админа); в тестах может не быть
+    notify: Notifier | None = None
 
 
 class ContextMiddleware(BaseMiddleware):
@@ -38,4 +41,5 @@ class ContextMiddleware(BaseMiddleware):
         data["db"] = self.ctx.db
         data["rates"] = self.ctx.rates
         data["panel"] = self.ctx.panel
+        data["notify"] = self.ctx.notify
         return await handler(event, data)

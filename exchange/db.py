@@ -72,6 +72,15 @@ CREATE TABLE IF NOT EXISTS video_waivers (
     PRIMARY KEY (client_tg_id, order_id)
 );
 
+-- Сотрудники, добавленные главным админом через бота (/team)
+CREATE TABLE IF NOT EXISTS team_members (
+    tg_id INTEGER PRIMARY KEY,
+    role TEXT NOT NULL,
+    name TEXT,
+    added_by INTEGER,
+    added_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS trusted_clients (
     tg_id INTEGER PRIMARY KEY,
     username TEXT,
@@ -728,6 +737,27 @@ class Database:
         )
         row = await cursor.fetchone()
         return int(row[0]) if row else None
+
+    async def list_team(self):
+        from exchange.team import Member
+
+        cursor = await self.conn.execute("SELECT tg_id, role, name FROM team_members")
+        return [Member(int(r[0]), str(r[1]), str(r[2] or "")) for r in await cursor.fetchall()]
+
+    async def set_team_member(self, tg_id: int, *, role: str, name: str, added_by: int) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO team_members (tg_id, role, name, added_by, added_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(tg_id) DO UPDATE SET role = excluded.role, name = excluded.name
+            """,
+            (tg_id, role, name, added_by, iso(utcnow())),
+        )
+        await self.conn.commit()
+
+    async def remove_team_member(self, tg_id: int) -> None:
+        await self.conn.execute("DELETE FROM team_members WHERE tg_id = ?", (tg_id,))
+        await self.conn.commit()
 
     async def remove_trusted(self, tg_id: int) -> None:
         await self.conn.execute("DELETE FROM trusted_clients WHERE tg_id = ?", (tg_id,))

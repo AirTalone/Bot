@@ -8,10 +8,16 @@ APP_DIR="${APP_DIR:-/opt/exchange-bot}"
 BRANCH="${REPO_BRANCH:-cursor/exchange-bot-flow-2782}"
 cd "$APP_DIR"
 
-echo "==> git fetch/checkout $BRANCH"
-git fetch origin "$BRANCH"
-git checkout "$BRANCH"
-git pull --ff-only origin "$BRANCH"
+# Сначала скачиваем новый код, потом перезапускаем ЭТОТ скрипт уже новой версии:
+# bash читает файл по ходу выполнения, и без перезапуска новые шаги сработали бы
+# только со второго раза.
+if [[ "${EXCHANGE_BOT_SCRIPT_UPDATED:-}" != "1" ]]; then
+  echo "==> git fetch/checkout $BRANCH"
+  git fetch origin "$BRANCH"
+  git checkout "$BRANCH"
+  git pull --ff-only origin "$BRANCH"
+  exec env EXCHANGE_BOT_SCRIPT_UPDATED=1 bash "$APP_DIR/scripts/update_rate_env_on_vps.sh" "$@"
+fi
 
 if [[ ! -f .env ]]; then
   echo "Нет .env в $APP_DIR"
@@ -44,6 +50,9 @@ add_if_missing SUPPORT_CONTACT Georgina771
 add_if_missing STAFF_TOPIC_MODE client
 # Чат инфы для алертов курса CC (пусто — админам в личку). ID — /chatid в том чате
 add_if_missing INFO_CHAT_ID ""
+# Главный админ (/team) и его канал для изменений в команде и алертов
+add_if_missing OWNER_IDS ""
+add_if_missing OWNER_CHAT_ID ""
 upsert RATE_REFRESH_SEC 15
 # Автопроверка PDF-чеков: заглушку (mock) меняем на свою проверку; http/local не трогаем
 if ! grep -q "^RECEIPT_PROVIDER=" .env || grep -q "^RECEIPT_PROVIDER=mock" .env; then

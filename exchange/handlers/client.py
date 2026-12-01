@@ -343,7 +343,7 @@ async def _notify_staff_new_order(bot: Bot, settings: Settings, order) -> None:
 
     if settings.staff_chat_id is not None:
         return  # есть рабочая группа — карточка придёт туда
-    targets = set(settings.support_ids) | set(settings.admin_ids)
+    targets = set(settings.all_staff_ids())
     text = "🆕 Новая заявка — нужны реквизиты\n\n" + staff_card(order)
     for tg_id in targets:
         try:
@@ -992,7 +992,7 @@ async def _notify_staff_receipt(
         f"{message}\n\n"
         + staff_card(order)
     )
-    for tg_id in set(settings.support_ids) | set(settings.admin_ids):
+    for tg_id in settings.all_staff_ids():
         try:
             await bot.send_message(tg_id, text, parse_mode="HTML")
         except Exception:

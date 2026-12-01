@@ -114,7 +114,9 @@ def welcome_text(
     parts.append("Нажмите «Обменять RUB → USDT» — и начнём 🙂")
 
     # Роль видят только сотрудники
-    if user_id is not None and settings.is_admin(user_id):
+    if user_id is not None and settings.is_owner(user_id):
+        parts.append("<i>Ваша роль: главный админ · команда — /team</i>")
+    elif user_id is not None and settings.is_admin(user_id):
         parts.append("<i>Ваша роль: админ</i>")
     elif user_id is not None and settings.is_support(user_id):
         parts.append("<i>Ваша роль: саппорт</i>")

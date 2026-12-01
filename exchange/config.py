@@ -26,8 +26,12 @@ def _parse_optional_int(raw: str) -> int | None:
 class Settings:
     bot_token: str
     database_path: Path
+    # Главный админ: всё, что админ, + управление командой (/team)
+    owner_ids: frozenset[int]
     admin_ids: frozenset[int]
     support_ids: frozenset[int]
+    # Канал / чат главного админа: изменения в команде + копии алертов. None — в личку
+    owner_chat_id: int | None
     # Рабочая группа сотрудников: туда приходят карточки заявок. None — по-старому, в личку.
     staff_chat_id: int | None
     # Темы в рабочей группе-форуме: client — тема на клиента (переписка + заявки),
@@ -81,11 +85,32 @@ class Settings:
     min_margin_percent: float  # мин. маржа при сумме ≤ 40к
     min_margin_percent_40k: float  # мин. маржа при сумме > 40к
 
+    def is_owner(self, tg_id: int) -> bool:
+        return tg_id in self.owner_ids
+
     def is_admin(self, tg_id: int) -> bool:
-        return tg_id in self.admin_ids
+        from exchange.team import ADMIN, TEAM
+
+        return tg_id in self.admin_ids or self.is_owner(tg_id) or tg_id in TEAM.ids(ADMIN)
 
     def is_support(self, tg_id: int) -> bool:
-        return tg_id in self.support_ids or self.is_admin(tg_id)
+        from exchange.team import SUPPORT, TEAM
+
+        return (
+            tg_id in self.support_ids or tg_id in TEAM.ids(SUPPORT) or self.is_admin(tg_id)
+        )
+
+    def all_admin_ids(self) -> frozenset[int]:
+        """Главные админы + админы из .env и из бота."""
+        from exchange.team import ADMIN, TEAM
+
+        return self.owner_ids | self.admin_ids | TEAM.ids(ADMIN)
+
+    def all_staff_ids(self) -> frozenset[int]:
+        """Все сотрудники: админы и саппорты."""
+        from exchange.team import SUPPORT, TEAM
+
+        return self.all_admin_ids() | self.support_ids | TEAM.ids(SUPPORT)
 
     def effective_rate(self) -> float:
         """Статический курс USDT с учётом спреда (fallback)."""
@@ -111,8 +136,10 @@ def load_settings() -> Settings:
     return Settings(
         bot_token=os.getenv("BOT_TOKEN", "").strip(),
         database_path=Path(db),
+        owner_ids=_parse_id_set(os.getenv("OWNER_IDS", "")),
         admin_ids=_parse_id_set(os.getenv("ADMIN_IDS", "")),
         support_ids=_parse_id_set(os.getenv("SUPPORT_IDS", "")),
+        owner_chat_id=_parse_optional_int(os.getenv("OWNER_CHAT_ID", "")),
         staff_chat_id=_parse_optional_int(os.getenv("STAFF_CHAT_ID", "")),
         staff_topic_mode=(
             "order"
