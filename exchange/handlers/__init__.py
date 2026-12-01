@@ -4,6 +4,7 @@ from exchange.handlers import (
     admin,
     cc_admin,
     client,
+    client_chat,
     common,
     fallback,
     staff,
@@ -21,6 +22,8 @@ def setup_routers(dp: Dispatcher) -> None:
     dp.include_router(staff.router)
     # /cc и /cctoken — раньше всех: работают в любом состоянии диалога
     dp.include_router(cc_admin.router)
+    # Ответы сотрудников из темы клиента → клиенту (группа-форум)
+    dp.include_router(client_chat.router)
     dp.include_router(common.router)
     dp.include_router(client.router)
     dp.include_router(wallet.router)

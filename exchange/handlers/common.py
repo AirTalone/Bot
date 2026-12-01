@@ -63,12 +63,22 @@ def help_text(settings: Settings) -> str:
         + "\n\n<b>Частые вопросы</b>\n"
         + f"<blockquote>{faq}</blockquote>"
     )
-    if settings.support_contact:
+    if chat_with_bot(settings):
+        text += (
+            "\n\n✍️ <b>Не нашли ответ?</b> Напишите вопрос прямо в этот чат — "
+            "оператор ответит здесь. Укажите номер заявки — так мы ответим быстрее."
+        )
+    elif settings.support_contact:
         text += (
             f"\n\nНе нашли ответ? Напишите оператору: @{settings.support_contact}. "
             "Укажите номер заявки — так мы ответим быстрее."
         )
     return text
+
+
+def chat_with_bot(settings: Settings) -> bool:
+    """Поддержка отвечает через бота (тема на клиента в рабочей группе)."""
+    return settings.staff_chat_id is not None and settings.staff_topic_mode == "client"
 
 
 def welcome_text(settings: Settings, user_id: int | None, rates=None) -> str:
@@ -135,7 +145,9 @@ async def cmd_help(message: Message, settings: Settings) -> None:
     await message.answer(
         help_text(settings),
         parse_mode="HTML",
-        reply_markup=support_contact_kb(settings.support_contact),
+        reply_markup=None
+        if chat_with_bot(settings)
+        else support_contact_kb(settings.support_contact),
     )
 
 

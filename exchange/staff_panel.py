@@ -12,6 +12,9 @@
   чтобы не засорять группу.
 
 Режим тем (группа — форум, в настройках группы включены «Темы»):
+STAFF_TOPIC_MODE=client (по умолчанию) — тема на клиента, см. client_topics.py:
+  все заявки клиента и переписка с ним в одной теме, значок — статус текущей заявки.
+STAFF_TOPIC_MODE=order — тема на заявку:
 - Каждая заявка — своя тема «🆕 EX-XXXXXX · 25 000 ₽». Значок в названии
   меняется по статусу; закрытые заявки — тема закрывается.
 - В теме: карточка с кнопками (закреплена, правится на месте), PDF-чек
@@ -37,6 +40,7 @@ from aiogram.fsm.storage.base import StorageKey
 from aiogram.types import BufferedInputFile, CallbackQuery, User
 
 from exchange.client_card import MOSCOW_TZ, fmt_rub, fmt_rub_plain
+from exchange.client_topics import NO_ORDER_ICON, ClientTopics
 from exchange.config import Settings
 from exchange.db import Database
 from exchange.keyboards import staff_card_kb
@@ -139,6 +143,8 @@ class StaffPanel:
         self._forum: bool | None = None
         # Одна синхронизация заявки за раз — иначе чек/видео выложатся дважды
         self._locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        # Режим «тема на клиента»: переписка + все заявки клиента в одной теме
+        self.clients = ClientTopics(bot, settings, db, is_forum=self.topics_enabled)
 
     @property
     def enabled(self) -> bool:
@@ -168,7 +174,10 @@ class StaffPanel:
         async with self._locks[order.id]:
             if await self.topics_enabled():
                 try:
-                    await self._sync_topic(order)
+                    if self.settings.staff_topic_mode == "client":
+                        await self._sync_client_topic(order)
+                    else:
+                        await self._sync_topic(order)
                     return
                 except _TopicUnavailable:
                     logger.exception(
@@ -178,7 +187,103 @@ class StaffPanel:
                     )
             await self._sync_card(order)
 
-    # ----- Режим тем -----
+    # ----- Режим «тема на клиента» -----
+
+    async def _sync_client_topic(self, order: Order) -> None:
+        """
+        Заявка в теме клиента: закреплённая карточка с кнопками (правится на месте),
+        история статусов, кто взял, чек и видео. Значок в названии темы — статус.
+        """
+        chat_id = self.chat_id
+        topic = await self.clients.ensure(order.client_tg_id, username=order.client_username)
+        if topic is None:
+            raise _TopicUnavailable
+        thread = int(topic["thread_id"])
+        tag = f"<b>{order.public_id}</b>"
+
+        owner = await self.db.get_owner(order.id)
+        text = staff_card_text(order, owner)
+        kb = staff_card_kb(order, owner_id=owner[0] if owner else None)
+        card = await self.db.get_staff_card(order.id)
+        post = await self.db.get_client_order_post(order.id)
+
+        first_time_here = (
+            post is None or post["chat_id"] != chat_id or post["thread_id"] != thread
+        )
+        if first_time_here:
+            # Заявка впервые в этой теме: старую тему заявки закрываем,
+            # старую карточку в общем чате убираем
+            await self._retire_order_topic(order, card)
+            card = None
+            post = await self.db.save_client_order_post(
+                order.id, chat_id=chat_id, thread_id=thread
+            )
+            await self.clients.log_event(
+                order.client_tg_id,
+                f"{order.public_id}: заявка на {fmt_rub(order.amount_rub)} ₽ — "
+                f"{order.status_label}",
+            )
+
+        # 1. Карточка
+        status_changed = card is not None and card[2] != order.status.value
+        await self._topic_card(order, chat_id, thread, text, kb, card)
+
+        # 2. История
+        if status_changed:
+            event = status_event_text(order).replace(" · ", f" · {tag} · ", 1)
+            await self._post(chat_id, thread, event)
+            await self.clients.log_event(order.client_tg_id, event)
+        owner_id = owner[0] if owner else None
+        if post["owner_id"] != owner_id:
+            if owner is not None:
+                line = f"🙋 {tag}: заявку взял {escape(owner[1])}"
+            else:
+                line = f"↩️ {tag}: заявку отпустили — она свободна"
+            await self._post(chat_id, thread, line)
+            await self.clients.log_event(order.client_tg_id, line)
+            await self.db.update_client_order_post(order.id, owner_id=owner_id)
+
+        # 3. Чек и видео
+        receipt_key = order.receipt_file_unique_id or order.receipt_file_id
+        if order.receipt_file_id and post["receipt_posted"] != receipt_key:
+            await self._post_receipt(order, chat_id, thread)
+            await self.db.update_client_order_post(order.id, receipt_posted=receipt_key)
+        video_id = (order.extra or {}).get("payment_video_file_id")
+        if video_id and post["video_posted"] != video_id:
+            await self._post_video(order, chat_id, thread, video_id)
+            await self.db.update_client_order_post(order.id, video_posted=video_id)
+
+        # 4. Значок статуса в названии темы; закрытая заявка — карточку открепить
+        closed = order.status in TOPIC_CLOSED_STATUSES
+        icon = NO_ORDER_ICON if closed else TOPIC_ICONS.get(order.status, "•")
+        await self.clients.set_icon(order.client_tg_id, icon)
+        if closed and status_changed:
+            saved = await self.db.get_staff_card(order.id)
+            if saved is not None:
+                await self._safe(
+                    self.bot.unpin_chat_message(chat_id, message_id=saved[1]),
+                    "unpin card",
+                )
+
+    async def _retire_order_topic(self, order: Order, card) -> None:
+        """Переход на темы клиентов: старая тема заявки закрывается с пометкой."""
+        old = await self.db.get_staff_topic(order.id)
+        if old is not None:
+            if not old["closed"] and old["chat_id"] == self.chat_id:
+                thread = int(old["thread_id"])
+                await self._post(
+                    self.chat_id, thread,
+                    "➡️ Заявка перенесена в тему клиента — дальше работа там.",
+                )
+                await self._safe(
+                    self.bot.close_forum_topic(self.chat_id, thread), "close old topic"
+                )
+                await self.db.update_staff_topic(order.id, closed=1)
+        elif card is not None:
+            # Карточка из режима без тем — в общем чате
+            await self._delete(card[0], card[1])
+
+    # ----- Режим «тема на заявку» -----
 
     async def _sync_topic(self, order: Order) -> None:
         chat_id = self.chat_id

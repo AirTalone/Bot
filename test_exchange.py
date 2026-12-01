@@ -22,6 +22,7 @@ def _settings(**overrides) -> Settings:
         admin_ids=frozenset({1}),
         support_ids=frozenset({2}),
         staff_chat_id=None,
+        staff_topic_mode="order",
         info_chat_id=None,
         support_contact="Georgina771",
         usdt_rate_rub=100.0,
@@ -1157,6 +1158,316 @@ class StaffTopicsTests(unittest.IsolatedAsyncioTestCase):
         # Новой темы не создавалось, карточка в общий чат не уходила
         self.assertEqual(len([c for c in self.calls if c[0] == "topic"]), 1)
         self.assertTrue(all(c[1] == 77 for c in self.calls if c[0] == "send"))
+
+
+def _tg_message(*, chat_id, user_id, text=None, thread=None, chat_type="private",
+                first_name="Иван", username="ivan", message_id=1, **extra):
+    from datetime import datetime, timezone
+
+    from aiogram.types import Chat, Message, User
+
+    return Message(
+        message_id=message_id,
+        date=datetime.now(timezone.utc),
+        chat=Chat(id=chat_id, type=chat_type),
+        from_user=User(id=user_id, is_bot=False, first_name=first_name, username=username),
+        text=text,
+        message_thread_id=thread,
+        is_topic_message=thread is not None or None,
+        **extra,
+    )
+
+
+class ClientTopicFakeBot:
+    """Фейковый бот для режима «тема на клиента»: пишет все вызовы в calls."""
+
+    def __init__(self, calls):
+        from itertools import count
+
+        self.calls = calls
+        self._mid = count(1000)
+        self._thread = count(77)
+        self.gone_threads: set[int] = set()
+        self.blocked: set[int] = set()
+
+    async def get_chat(self, chat_id):
+        from types import SimpleNamespace
+
+        return SimpleNamespace(is_forum=True)
+
+    async def create_forum_topic(self, chat_id, name):
+        from types import SimpleNamespace
+
+        thread = next(self._thread)
+        self.calls.append(("topic", thread, name))
+        return SimpleNamespace(message_thread_id=thread)
+
+    async def edit_forum_topic(self, chat_id, thread, name):
+        self.calls.append(("rename", thread, name))
+
+    async def close_forum_topic(self, chat_id, thread):
+        self.calls.append(("close", thread))
+
+    async def reopen_forum_topic(self, chat_id, thread):
+        self.calls.append(("reopen", thread))
+
+    async def pin_chat_message(self, chat_id, message_id, **kw):
+        self.calls.append(("pin", message_id))
+
+    async def unpin_chat_message(self, chat_id, message_id=None, **kw):
+        self.calls.append(("unpin", message_id))
+
+    def _check(self, chat_id, thread):
+        from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
+
+        if thread in self.gone_threads:
+            raise TelegramBadRequest(method=None, message="Bad Request: message thread not found")
+        if chat_id in self.blocked:
+            raise TelegramForbiddenError(method=None, message="Forbidden: bot was blocked by the user")
+
+    async def send_message(self, chat_id, text, **kw):
+        from types import SimpleNamespace
+
+        thread = kw.get("message_thread_id")
+        self._check(chat_id, thread)
+        mid = next(self._mid)
+        self.calls.append(("send", chat_id, thread, mid, text))
+        return SimpleNamespace(message_id=mid)
+
+    async def copy_message(self, chat_id, from_chat_id, message_id, **kw):
+        from types import SimpleNamespace
+
+        thread = kw.get("message_thread_id")
+        self._check(chat_id, thread)
+        self.calls.append(("copy", chat_id, thread, message_id, kw.get("caption")))
+        return SimpleNamespace(message_id=next(self._mid))
+
+    async def edit_message_text(self, text, chat_id, message_id, **kw):
+        self.calls.append(("edit", message_id, text))
+
+    async def delete_message(self, chat_id, message_id):
+        self.calls.append(("delete", message_id))
+
+    async def download(self, file_id):
+        from io import BytesIO
+
+        return BytesIO(b"%PDF-1.4 ok")
+
+    async def send_document(self, chat_id, document, **kw):
+        self.calls.append(("doc", kw.get("message_thread_id"), getattr(document, "filename", document)))
+
+    async def send_video(self, chat_id, video, **kw):
+        self.calls.append(("video", kw.get("message_thread_id"), video))
+
+    async def set_message_reaction(self, chat_id, message_id, reaction):
+        self.calls.append(("react", message_id, reaction[0].emoji))
+
+
+class ClientTopicsTests(unittest.IsolatedAsyncioTestCase):
+    """STAFF_TOPIC_MODE=client: у каждого клиента одна тема — переписка и все его заявки."""
+
+    GROUP = -100500
+
+    async def asyncSetUp(self) -> None:
+        from exchange.staff_panel import StaffPanel
+
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.settings = _settings(
+            database_path=db_path, staff_chat_id=self.GROUP, staff_topic_mode="client",
+        )
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.calls = []
+        self.bot = ClientTopicFakeBot(self.calls)
+        self.panel = StaffPanel(self.bot, self.settings, self.db)
+        self.orders = OrderService(
+            db=self.db, settings=self.settings,
+            receipt_checker=MockReceiptChecker(), on_change=self.panel.sync,
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.db.close()
+        self.tmp.cleanup()
+
+    def _of(self, kind):
+        return [c for c in self.calls if c[0] == kind]
+
+    async def test_orders_live_in_one_client_topic(self) -> None:
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        public = order.public_id
+        # Одна тема на клиента, сначала без значка заявки, потом — значок статуса
+        self.assertEqual(self._of("topic"), [("topic", 77, "💬 @c")])
+        self.assertIn(("rename", 77, "🆕 @c"), self.calls)
+        sends = self._of("send")
+        self.assertIn("ID: <code>10</code>", sends[0][4])  # шапка темы
+        card = sends[1]
+        self.assertEqual(card[2], 77)
+        self.assertIn(("pin", card[3]), self.calls)
+
+        order = await self.orders.assign_requisites(
+            order, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7900")
+        )
+        self.assertIn(card[3], [c[1] for c in self._of("edit")])
+        self.assertTrue(any(
+            f"<b>{public}</b>" in c[4] and "ждём оплату" in c[4] for c in self._of("send")
+        ))
+        self.assertIn(("rename", 77, "💳 @c"), self.calls)
+
+        order, _ = await self.orders.submit_receipt(
+            order, file_id="pdf1", file_unique_id="u1", file_bytes=b"ok",
+            filename="чек.pdf", mime_type="application/pdf",
+            video_file_id="vid1", video_kind="video",
+        )
+        self.assertEqual(self._of("doc"), [("doc", 77, f"{public}_25000.pdf")])
+        self.assertEqual(self._of("video"), [("video", 77, "vid1")])
+        await self.panel.sync(order)
+        self.assertEqual(len(self._of("doc")), 1)  # не дублируется
+
+        await self.orders.cancel(order, reason="тест")
+        self.assertIn(("rename", 77, "💬 @c"), self.calls)
+        self.assertIn(("unpin", card[3]), self.calls)
+        self.assertEqual(self._of("close"), [])  # тема клиента не закрывается
+
+        # Следующая заявка того же клиента — в ту же тему, новая карточка
+        await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=5000, usdt_address="",
+        )
+        self.assertEqual(len(self._of("topic")), 1)
+        self.assertTrue(all(c[2] == 77 for c in self._of("send")))
+        self.assertEqual(len(self._of("pin")), 2)
+
+        # Всё попало в журнал
+        log = await self.db.list_chat_log(10)
+        self.assertTrue(all(r["direction"] == "event" for r in log))
+        self.assertTrue(any("ждём оплату" in r["text"] for r in log))
+        self.assertFalse(any("<" in r["text"] for r in log))  # без HTML
+
+    async def test_switch_from_order_topics_closes_old_topic(self) -> None:
+        from dataclasses import replace
+
+        self.panel.settings = replace(self.settings, staff_topic_mode="order")
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        old_thread = self._of("topic")[0][1]
+        self.panel.settings = self.settings  # обновили бота → темы клиентов
+        self.panel.clients.settings = self.settings
+        await self.panel.sync(order)
+        new_thread = self._of("topic")[1][1]
+        self.assertNotEqual(old_thread, new_thread)
+        self.assertTrue(any(
+            c[2] == old_thread and "перенесена в тему клиента" in c[4] for c in self._of("send")
+        ))
+        self.assertIn(("close", old_thread), self.calls)
+        self.assertEqual(self._of("send")[-1][2], new_thread)  # новая карточка — в теме клиента
+
+    async def test_client_message_goes_to_topic_and_reply_goes_back(self) -> None:
+        clients = self.panel.clients
+        msg = _tg_message(chat_id=10, user_id=10, text="Когда реквизиты? <скоро>")
+        self.assertTrue(await clients.from_client(msg))
+        self.assertEqual(self._of("topic"), [("topic", 77, "💬 Иван @ivan")])
+        relayed = self._of("send")[-1]
+        self.assertEqual(relayed[2], 77)
+        self.assertEqual(relayed[4], "👤 Когда реквизиты? &lt;скоро&gt;")
+
+        photo = _tg_message(
+            chat_id=10, user_id=10, message_id=2, caption="чек",
+            photo=[{"file_id": "ph", "file_unique_id": "u", "width": 1, "height": 1}],
+        )
+        self.assertTrue(await clients.from_client(photo))
+        self.assertEqual(self._of("copy")[-1], ("copy", self.GROUP, 77, 2, "👤 чек"))
+
+        reply = _tg_message(
+            chat_id=self.GROUP, user_id=2, text="Через 5 минут", thread=77,
+            chat_type="supergroup", first_name="Оля", username="olya", message_id=50,
+        )
+        ok, error = await clients.to_client(reply, 10)
+        self.assertTrue(ok, error)
+        out = self._of("send")[-1]
+        self.assertEqual(out[1], 10)
+        self.assertIn("Поддержка", out[4])
+        self.assertIn("Через 5 минут", out[4])
+
+        self.bot.blocked.add(10)
+        ok, error = await clients.to_client(reply, 10)
+        self.assertFalse(ok)
+        self.assertIn("заблокировал", error)
+
+        log = await self.db.list_chat_log(10)
+        self.assertEqual([r["direction"] for r in log], ["in", "in", "out"])
+        self.assertEqual(log[1]["kind"], "photo")
+        self.assertEqual(log[2]["author_name"], "@olya")
+
+        history = await clients.history_file(10)
+        text = history.data.decode("utf-8")
+        self.assertIn("👤 Клиент: Когда реквизиты?", text)
+        self.assertIn("👤 Клиент: [фото] чек", text)
+        self.assertIn("💬 Поддержка (@olya): Через 5 минут", text)
+
+    async def test_deleted_topic_is_recreated(self) -> None:
+        clients = self.panel.clients
+        await clients.from_client(_tg_message(chat_id=10, user_id=10, text="раз"))
+        self.bot.gone_threads.add(77)  # тему удалили руками
+        self.assertTrue(await clients.from_client(
+            _tg_message(chat_id=10, user_id=10, text="два", message_id=2)
+        ))
+        self.assertEqual([c[1] for c in self._of("topic")], [77, 78])
+        self.assertEqual(self._of("send")[-1][2], 78)
+        self.assertEqual((await self.db.get_client_topic(10))["thread_id"], 78)
+
+    async def test_staff_handler_note_reply_and_ignores(self) -> None:
+        from exchange.handlers.client_chat import staff_to_client
+
+        clients = self.panel.clients
+        await clients.from_client(_tg_message(chat_id=10, user_id=10, text="привет"))
+        sent_before = len(self._of("send"))
+
+        def staff_msg(text, mid, user_id=2):
+            return _tg_message(
+                chat_id=self.GROUP, user_id=user_id, text=text, thread=77,
+                chat_type="supergroup", first_name="Оля", username="olya", message_id=mid,
+            )
+
+        await staff_to_client(staff_msg("!клиент нервный", 60), self.settings, self.db, self.panel)
+        await staff_to_client(staff_msg("/stats", 61), self.settings, self.db, self.panel)
+        await staff_to_client(staff_msg("я не сотрудник", 62, user_id=999), self.settings, self.db, self.panel)
+        self.assertEqual(len(self._of("send")), sent_before)  # клиенту ничего не ушло
+        self.assertIn(("react", 60, "👀"), self.calls)
+
+        await staff_to_client(staff_msg("Здравствуйте!", 63), self.settings, self.db, self.panel)
+        self.assertEqual(self._of("send")[-1][1], 10)
+        self.assertIn(("react", 63, "👍"), self.calls)
+        log = await self.db.list_chat_log(10)
+        self.assertEqual([r["direction"] for r in log], ["in", "note", "out"])
+
+    async def test_relay_from_fallback(self) -> None:
+        from exchange.handlers.fallback import relay_to_support
+        from exchange.models import utcnow
+
+        self.panel.clients._last_ack[10] = utcnow()  # без «передали оператору»
+        msg = _tg_message(chat_id=10, user_id=10, text="вопрос")
+        self.assertTrue(await relay_to_support(msg, self.settings, self.panel))
+        cmd = _tg_message(chat_id=10, user_id=10, text="/unknown", message_id=2)
+        self.assertFalse(await relay_to_support(cmd, self.settings, self.panel))
+        staff = _tg_message(chat_id=2, user_id=2, text="я саппорт", message_id=3)
+        self.assertFalse(await relay_to_support(staff, self.settings, self.panel))
+        self.assertEqual(len(await self.db.list_chat_log(10)), 1)
+
+    def test_ack_throttled_and_help_text(self) -> None:
+        from exchange.handlers.common import help_text
+
+        clients = self.panel.clients
+        self.assertTrue(clients.need_ack(10))
+        self.assertFalse(clients.need_ack(10))
+        self.assertTrue(clients.need_ack(11))
+        text = help_text(self.settings)
+        self.assertIn("Напишите вопрос прямо в этот чат", text)
+        self.assertNotIn("@Georgina771", text)
+        old = help_text(_settings(staff_topic_mode="order"))
+        self.assertIn("@Georgina771", old)
 
 
 class StatsTests(unittest.IsolatedAsyncioTestCase):

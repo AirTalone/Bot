@@ -30,6 +30,9 @@ class Settings:
     support_ids: frozenset[int]
     # Рабочая группа сотрудников: туда приходят карточки заявок. None — по-старому, в личку.
     staff_chat_id: int | None
+    # Темы в рабочей группе-форуме: client — тема на клиента (переписка + заявки),
+    # order — тема на заявку
+    staff_topic_mode: str
     # Чат инфы: туда алерты «курс CC не обновляется». None — в личку админам.
     info_chat_id: int | None
     # Юзернейм оператора поддержки для клиентов (без @)
@@ -107,6 +110,11 @@ def load_settings() -> Settings:
         admin_ids=_parse_id_set(os.getenv("ADMIN_IDS", "")),
         support_ids=_parse_id_set(os.getenv("SUPPORT_IDS", "")),
         staff_chat_id=_parse_optional_int(os.getenv("STAFF_CHAT_ID", "")),
+        staff_topic_mode=(
+            "order"
+            if os.getenv("STAFF_TOPIC_MODE", "client").strip().lower() == "order"
+            else "client"
+        ),
         info_chat_id=_parse_optional_int(os.getenv("INFO_CHAT_ID", "")),
         support_contact=os.getenv("SUPPORT_CONTACT", "Georgina771").strip().lstrip("@"),
         usdt_rate_rub=float(os.getenv("USDT_RATE_RUB", "90")),

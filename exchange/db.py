@@ -88,7 +88,46 @@ CREATE TABLE IF NOT EXISTS staff_topics (
     owner_id INTEGER,             -- кто вёл заявку при прошлой синхронизации
     closed INTEGER NOT NULL DEFAULT 0
 );
+
+-- Режим «тема на клиента» (STAFF_TOPIC_MODE=client): одна тема на клиента
+CREATE TABLE IF NOT EXISTS client_topics (
+    client_tg_id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL,
+    name TEXT NOT NULL DEFAULT '',     -- имя клиента в Telegram
+    username TEXT,                     -- @username без @
+    title TEXT NOT NULL DEFAULT '',    -- текущее название темы
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_client_topics_thread ON client_topics(chat_id, thread_id);
+
+-- Что по заявке уже выложено в тему клиента (карточка лежит в staff_cards)
+CREATE TABLE IF NOT EXISTS client_order_posts (
+    order_id INTEGER PRIMARY KEY,
+    chat_id INTEGER NOT NULL,
+    thread_id INTEGER NOT NULL,
+    receipt_posted TEXT,
+    video_posted TEXT,
+    owner_id INTEGER
+);
+
+-- Вся переписка с клиентом и события заявок (копия на случай удаления темы)
+CREATE TABLE IF NOT EXISTS chat_log (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    client_tg_id INTEGER NOT NULL,
+    direction TEXT NOT NULL,           -- in: клиент · out: поддержка клиенту · note: заметка · event: заявка
+    author_id INTEGER,
+    author_name TEXT,
+    kind TEXT NOT NULL,                -- text / photo / document / video / voice / ...
+    text TEXT,
+    file_id TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_chat_log_client ON chat_log(client_tg_id, id);
 """
+
+CLIENT_TOPIC_FIELDS = frozenset({"name", "username", "title"})
+CLIENT_POST_FIELDS = frozenset({"receipt_posted", "video_posted", "owner_id"})
 
 # Поля staff_topics, которые можно менять через update_staff_topic
 STAFF_TOPIC_FIELDS = frozenset(
@@ -432,6 +471,137 @@ class Database:
             (*fields.values(), order_id),
         )
         await self.conn.commit()
+
+    # ----- Темы клиентов (STAFF_TOPIC_MODE=client) -----
+
+    async def get_client_topic(self, client_tg_id: int) -> dict | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM client_topics WHERE client_tg_id = ?", (client_tg_id,)
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    async def find_client_by_thread(self, chat_id: int, thread_id: int) -> dict | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM client_topics WHERE chat_id = ? AND thread_id = ?",
+            (chat_id, thread_id),
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    async def save_client_topic(
+        self,
+        client_tg_id: int,
+        *,
+        chat_id: int,
+        thread_id: int,
+        name: str,
+        username: str | None,
+        title: str,
+    ) -> dict:
+        await self.conn.execute(
+            """
+            INSERT INTO client_topics
+                (client_tg_id, chat_id, thread_id, name, username, title, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(client_tg_id) DO UPDATE SET
+                chat_id = excluded.chat_id,
+                thread_id = excluded.thread_id,
+                name = excluded.name,
+                username = excluded.username,
+                title = excluded.title,
+                created_at = excluded.created_at
+            """,
+            (client_tg_id, chat_id, thread_id, name, username, title, iso(utcnow())),
+        )
+        await self.conn.commit()
+        return await self.get_client_topic(client_tg_id)  # type: ignore[return-value]
+
+    async def update_client_topic(self, client_tg_id: int, **fields) -> None:
+        unknown = set(fields) - CLIENT_TOPIC_FIELDS
+        if unknown:
+            raise ValueError(f"unknown client_topics fields: {unknown}")
+        if not fields:
+            return
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        await self.conn.execute(
+            f"UPDATE client_topics SET {assignments} WHERE client_tg_id = ?",
+            (*fields.values(), client_tg_id),
+        )
+        await self.conn.commit()
+
+    async def delete_client_topic(self, client_tg_id: int) -> None:
+        await self.conn.execute(
+            "DELETE FROM client_topics WHERE client_tg_id = ?", (client_tg_id,)
+        )
+        await self.conn.commit()
+
+    async def get_client_order_post(self, order_id: int) -> dict | None:
+        cursor = await self.conn.execute(
+            "SELECT * FROM client_order_posts WHERE order_id = ?", (order_id,)
+        )
+        row = await cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    async def save_client_order_post(
+        self, order_id: int, *, chat_id: int, thread_id: int
+    ) -> dict:
+        await self.conn.execute(
+            """
+            INSERT INTO client_order_posts (order_id, chat_id, thread_id)
+            VALUES (?, ?, ?)
+            ON CONFLICT(order_id) DO UPDATE SET
+                chat_id = excluded.chat_id,
+                thread_id = excluded.thread_id,
+                receipt_posted = NULL,
+                video_posted = NULL,
+                owner_id = NULL
+            """,
+            (order_id, chat_id, thread_id),
+        )
+        await self.conn.commit()
+        return await self.get_client_order_post(order_id)  # type: ignore[return-value]
+
+    async def update_client_order_post(self, order_id: int, **fields) -> None:
+        unknown = set(fields) - CLIENT_POST_FIELDS
+        if unknown:
+            raise ValueError(f"unknown client_order_posts fields: {unknown}")
+        if not fields:
+            return
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        await self.conn.execute(
+            f"UPDATE client_order_posts SET {assignments} WHERE order_id = ?",
+            (*fields.values(), order_id),
+        )
+        await self.conn.commit()
+
+    async def add_chat_log(
+        self,
+        client_tg_id: int,
+        *,
+        direction: str,
+        kind: str,
+        text: str | None = None,
+        file_id: str | None = None,
+        author_id: int | None = None,
+        author_name: str | None = None,
+    ) -> None:
+        await self.conn.execute(
+            """
+            INSERT INTO chat_log
+                (client_tg_id, direction, author_id, author_name, kind, text, file_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (client_tg_id, direction, author_id, author_name, kind, text, file_id,
+             iso(utcnow())),
+        )
+        await self.conn.commit()
+
+    async def list_chat_log(self, client_tg_id: int) -> list[dict]:
+        cursor = await self.conn.execute(
+            "SELECT * FROM chat_log WHERE client_tg_id = ? ORDER BY id", (client_tg_id,)
+        )
+        return [dict(r) for r in await cursor.fetchall()]
 
     # ----- Кто ведёт заявку -----
 

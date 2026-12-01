@@ -40,6 +40,8 @@ upsert RATE_MODE auto
 upsert RATE_FORMULA cc
 add_if_missing TARGET_INCOME_PERCENT 1.25
 add_if_missing SUPPORT_CONTACT Georgina771
+# Темы в рабочей группе: client — тема на клиента (переписка + заявки), order — тема на заявку
+add_if_missing STAFF_TOPIC_MODE client
 # Чат инфы для алертов курса CC (пусто — админам в личку). ID — /chatid в том чате
 add_if_missing INFO_CHAT_ID ""
 upsert RATE_REFRESH_SEC 15
