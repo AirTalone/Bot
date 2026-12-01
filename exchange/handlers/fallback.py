@@ -17,7 +17,7 @@ from aiogram.types import Message
 
 from exchange.client_topics import ACK_TEXT
 from exchange.config import Settings
-from exchange.handlers.common import welcome_text
+from exchange.handlers.common import _first_name, welcome_text
 from exchange.keyboards import client_main_kb
 from exchange.screen import detach_step
 from exchange.staff_panel import StaffPanel
@@ -41,7 +41,7 @@ async def relay_to_support(message: Message, settings: Settings, panel: StaffPan
         return False
     if panel.clients.need_ack(user.id):
         try:
-            await message.answer(ACK_TEXT)
+            await message.answer(ACK_TEXT, parse_mode="HTML")  # ✉️ — премиум-эмодзи
         except Exception:
             logger.exception("ack to client %s failed", user.id)
     return True
@@ -56,7 +56,7 @@ async def any_text_shows_menu(
         return
     user_id = message.from_user.id if message.from_user else None
     await message.answer(
-        welcome_text(settings, user_id, rates),
+        welcome_text(settings, user_id, rates, name=_first_name(message.from_user)),
         reply_markup=client_main_kb(),
         parse_mode="HTML",
     )
@@ -70,8 +70,8 @@ async def any_other_shows_menu(
         return
     user_id = message.from_user.id if message.from_user else None
     await message.answer(
-        "Пользуйтесь кнопками внизу.\n\n"
-        + welcome_text(settings, user_id, rates),
+        "Выберите действие кнопками внизу 👇\n\n"
+        + welcome_text(settings, user_id, rates, name=_first_name(message.from_user)),
         reply_markup=client_main_kb(),
         parse_mode="HTML",
     )

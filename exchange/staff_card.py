@@ -10,6 +10,7 @@ from zoneinfo import ZoneInfo
 
 from exchange.client_card import fmt_rub
 from exchange.models import Order
+from exchange.tron import txid_link
 from exchange.statuses import OrderStatus
 
 MOSCOW_TZ = ZoneInfo("Europe/Moscow")
@@ -87,16 +88,23 @@ def _margin_lines(order: Order) -> list[str]:
     return lines
 
 
-def _receipt_line(order: Order) -> str | None:
+def _check_problems(message: str) -> list[str]:
+    """Из разбора автопроверки — только пункты с ❌ / ⚠️ (что именно не так)."""
+    parts = [p.strip() for p in (message or "").split(" · ") if p.strip()]
+    problems = [p for p in parts if "❌" in p or "⚠️" in p]
+    return problems if problems else parts[:3]
+
+
+def _receipt_lines(order: Order) -> list[str]:
     status = order.receipt_check_status
     if not status:
-        return None
-    msg = escape(order.receipt_check_message or "")
+        return []
     if status == "pending":
-        return "🧾 Чек: ⏳ на автопроверке"
+        return ["🧾 Чек: ⏳ на автопроверке"]
     if status == "passed":
-        return "🧾 Чек: ✅ автопроверка пройдена"
-    return "🧾 Чек: ⚠️ не прошёл" + (f" — {msg}" if msg else "")
+        return ["🧾 Чек: ✅ автопроверка пройдена"]
+    head = "🧾 Чек: 👀 проверьте вручную" if status == "review" else "🧾 Чек: ⚠️ не прошёл"
+    return [head] + [f"   • {escape(p)}" for p in _check_problems(order.receipt_check_message or "")]
 
 
 def staff_rate_text(rates, settings) -> str:
@@ -194,64 +202,107 @@ def stale_hold_alert(order: Order, *, hours: float, owner: str | None) -> str:
     )
 
 
+# Шаги заявки: на каждом в карточке только то, что нужно для действия
+NEW = frozenset({OrderStatus.AWAITING_REQUISITES})
+PAYING = frozenset({OrderStatus.AWAITING_PAYMENT, OrderStatus.CHECKING_RECEIPT})
+REVIEW = frozenset(
+    {OrderStatus.RECEIPT_REJECTED, OrderStatus.AWAITING_SUPPORT_REVIEW, OrderStatus.DISPUTED}
+)
+PAYOUT = frozenset({OrderStatus.AWAITING_PAYOUT})
+
+
+def _video_line(order: Order) -> str | None:
+    extra = order.extra or {}
+    if extra.get("payment_video_file_id"):
+        return "🎥 Видео перевода: есть"
+    if extra.get("video_waived_once"):
+        return "🎥 Видео: принято без видео (разово) — клиента предупредим в следующий раз"
+    if extra.get("no_video") and extra.get("video_required") is not False:
+        warned = extra.get("video_warned_after")
+        return (
+            "🎥 Видео: ⚠️ у клиента нет видео — PDF-чек сохранён"
+            + (f"\n   ↳ в {escape(warned)} уже принимали без видео, клиент был предупреждён"
+               if warned else "")
+        )
+    if extra.get("pending_pdf") and order.status == OrderStatus.AWAITING_PAYMENT:
+        return "📄 PDF-чек получен, ждём видео перевода"
+    return None
+
+
 def staff_card(
     order: Order, *, owner: tuple[int, str] | None = None, show_owner: bool = False
 ) -> str:
-    """Текст карточки для сотрудников (HTML)."""
-    icon, title = STAFF_VIEW.get(order.status, ("•", order.status_label))
+    """
+    Текст карточки для сотрудников (HTML). Показываем только нужное на текущем шаге:
+      новая — курс, CC, себестоимость, доход (решить, брать ли);
+      оплата — реквизиты и срок;  проверка — реквизиты, проблемы чека, видео;
+      выплата — сумма USDT и кошелёк;  закрыта — итог (TxID / причина).
+    """
+    status = order.status
+    extra = order.extra or {}
+    icon, title = STAFF_VIEW.get(status, ("•", order.status_label))
     user = (
         f"@{escape(order.client_username)}"
         if order.client_username
         else f"<code>{order.client_tg_id}</code>"
     )
-    wallet = (
-        f"<code>{escape(order.usdt_address)}</code>"
-        if order.has_usdt_address
-        else "не указан"
-    )
+    trusted = extra.get("video_required") is False
 
+    amount = f"💸 {fmt_rub(order.amount_rub)} ₽ → <b>{order.usdt_exact} USDT</b>"
+    if status not in NEW and status not in PAYOUT and status not in CLOSED:
+        amount += f" · курс {order.rate:.2f}"
     lines = [
         f"{icon} <b>{order.public_id} — {title}</b>",
         DIVIDER,
-        f"👤 Клиент: {user}"
-        + (" · ⭐ доверенный" if (order.extra or {}).get("video_required") is False else ""),
-        f"💸 {fmt_rub(order.amount_rub)} ₽ → <b>{order.usdt_exact} USDT</b>",
-        _rate_line(order),
-        *_margin_lines(order),
-        f"👛 Кошелёк: {wallet}",
+        f"👤 Клиент: {user}" + (" · ⭐ доверенный" if trusted else ""),
+        amount,
     ]
 
-    if order.requisites_detail:
+    if status in NEW:
+        lines.append(_rate_line(order))
+        lines += _margin_lines(order)
+    elif status in PAYING | REVIEW and extra.get("margin_ok") is False:
+        # Низкий доход — напоминаем, пока оплата не подтверждена
+        lines += [line for line in _margin_lines(order) if line.startswith("💰")]
+
+    if status in PAYOUT:
+        if order.has_usdt_address:
+            lines.append(f"👛 Кошелёк: <code>{escape(order.usdt_address)}</code>")
+        else:
+            lines.append("👛 Кошелёк: ⚠️ <b>не указан</b> — попросите клиента или «👛 Кошелёк USDT»")
+        if order.receipt_check_status and order.receipt_check_status != "passed":
+            lines.append("🧾 Чек: автопроверка не пройдена — одобрен вручную")
+    elif order.has_usdt_address and status not in CLOSED:
+        lines.append(f"👛 Кошелёк: <code>{escape(order.usdt_address)}</code>")
+
+    if order.requisites_detail and status in PAYING | REVIEW:
         req = [escape(order.requisites_bank or "—"), f"<code>{escape(order.requisites_detail)}</code>"]
         if order.requisites_holder:
             req.append(escape(order.requisites_holder))
         lines.append("🏦 Реквизиты: " + " · ".join(req))
-    if order.status == OrderStatus.AWAITING_PAYMENT and order.payment_deadline_at:
+    if status == OrderStatus.AWAITING_PAYMENT and order.payment_deadline_at:
         deadline = order.payment_deadline_at.astimezone(MOSCOW_TZ).strftime("%H:%M")
-        extended = " (продлено)" if (order.extra or {}).get("deadline_extended") else ""
+        extended = " (продлено)" if extra.get("deadline_extended") else ""
         lines.append(f"⏳ Оплатить до {deadline} МСК{extended}")
-    receipt = _receipt_line(order)
-    if receipt:
-        lines.append(receipt)
-    extra = order.extra or {}
-    if extra.get("payment_video_file_id"):
-        lines.append("🎥 Видео перевода: есть")
-    elif extra.get("no_video") and extra.get("video_required") is not False:
-        lines.append("🎥 Видео: ⚠️ клиент не может прислать — направлен к оператору")
-    elif order.receipt_file_id and extra.get("video_required") is False:
-        lines.append("🎥 Видео: не нужно (доверенный клиент)")
+
+    if status in PAYING | REVIEW:
+        lines += _receipt_lines(order)
+        video = _video_line(order)
+        if video:
+            lines.append(video)
+
     if order.payout_txid:
-        lines.append(f"🔗 TxID: <code>{escape(order.payout_txid)}</code>")
-    if order.cancel_reason and order.status in {OrderStatus.CANCELLED, OrderStatus.EXPIRED}:
+        lines.append(f"🔗 Перевод: {txid_link(order.payout_txid)}")
+    if order.cancel_reason and status in {OrderStatus.CANCELLED, OrderStatus.EXPIRED}:
         lines.append(f"📝 Причина: {escape(order.cancel_reason)}")
-    if order.support_note and order.status == OrderStatus.DISPUTED:
+    if order.support_note and status == OrderStatus.DISPUTED:
         lines.append(f"📝 Спор: {escape(order.support_note)}")
 
     if show_owner:
         lines.append(DIVIDER)
         if owner is not None:
             lines.append(f"🙋 Ведёт: {escape(owner[1])}")
-        elif order.status not in CLOSED:
+        elif status not in CLOSED:
             lines.append("🙋 Никто не взял")
         else:
             lines.pop()  # закрытая и никем не взятая — без нижнего разделителя

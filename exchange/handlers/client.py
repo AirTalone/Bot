@@ -9,6 +9,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from exchange.client_card import (
+    CLIENT_CANCEL_REASON,
     CLOSED_STATUSES,
     client_card,
     client_orders_list,
@@ -18,10 +19,10 @@ from exchange.client_card import (
 from exchange.config import Settings
 from exchange.staff_card import staff_card
 from exchange.db import Database
-from exchange.handlers.common import welcome_text
+from exchange.handlers.common import _first_name, chat_with_bot, welcome_text
 from exchange.keyboards import (
     no_video_kb,
-    support_contact_kb,
+    no_video_support_kb,
     client_back_kb,
     client_cancel_confirm_kb,
     client_main_kb,
@@ -35,6 +36,8 @@ from exchange.services import OrderError, OrderService
 from exchange.staff_panel import StaffPanel
 from exchange.states import ClientCreateOrder, ClientUploadReceipt
 from exchange.statuses import OrderStatus
+from exchange.receipt.pdf_check import MAX_RECEIPT_BYTES
+from exchange.tron import check_trc20_address
 
 logger = logging.getLogger(__name__)
 router = Router(name="client")
@@ -140,7 +143,7 @@ async def back_to_menu(
         pass
     # 3. Показываем главное меню (то же, что по /start)
     await callback.message.answer(  # type: ignore[union-attr]
-        welcome_text(settings, callback.from_user.id, rates),
+        welcome_text(settings, callback.from_user.id, rates, name=_first_name(callback.from_user)),
         reply_markup=client_main_kb(),
         parse_mode="HTML",
     )
@@ -165,7 +168,10 @@ async def cancel_create(
     """Отмена создания заявки → главное меню (как кнопка «Назад»)."""
     await state.clear()
     await message.answer(
-        welcome_text(settings, message.from_user.id if message.from_user else None, rates),
+        welcome_text(
+            settings, message.from_user.id if message.from_user else None, rates,
+            name=_first_name(message.from_user),
+        ),
         reply_markup=client_main_kb(),
         parse_mode="HTML",
     )
@@ -178,7 +184,7 @@ async def process_amount(
     amount = _parse_amount(message.text or "")
     error = ""
     if amount is None:
-        error = "Не получилось распознать сумму. Напишите только число."
+        error = "Не получилось распознать сумму. Напишите только число, например: 15000"
     elif amount < settings.min_amount_rub:
         error = f"Минимальная сумма — {fmt_rub(settings.min_amount_rub)} ₽."
     elif amount > settings.max_amount_rub:
@@ -199,14 +205,20 @@ async def process_amount(
         discount_note = (
             f"\n🎁 Выгода от суммы: курс лучше на {quote.amount_discount_rub:g} ₽"
         )
+    # Сводка — в цитате (информация), ниже отдельным блоком — что сделать сейчас
     await message.answer(
-        "🔄 <b>Ваш обмен</b>\n\n"
+        "🔄 <b>Ваш обмен</b>\n"
+        "<blockquote>"
         f"📤 Отдаёте: <b>{fmt_rub(amount)} ₽</b>\n"
         f"📥 Получаете: <b>≈ {fmt_usdt(usdt)} USDT</b>\n"
         f"💱 Курс: <b>{quote.suggested_rate:.2f} ₽</b> за 1 USDT"
-        f"{discount_note}\n\n"
-        "Куда отправить USDT? Пришлите адрес кошелька (TRC-20)\n"
-        "или нажмите «Указать позже».",
+        f"{discount_note}"
+        "</blockquote>\n"
+        "👛 <b>Следующий шаг: адрес кошелька</b>\n\n"
+        "👇 Отправьте сообщением адрес <b>USDT TRC-20</b>\n"
+        "(начинается с буквы <code>T</code>).\n\n"
+        "Нет адреса под рукой? Нажмите <b>«Указать позже»</b> — "
+        "заявка создастся, адрес добавите до выплаты.",
         parse_mode="HTML",
         reply_markup=client_skip_address_kb(),
     )
@@ -296,6 +308,17 @@ async def process_address(
 ) -> None:
     raw = (message.text or "").strip()
     address = "" if _is_skip_address(raw) else raw
+    if address:
+        address, error = check_trc20_address(address)
+        if error:
+            await message.answer(
+                f"⚠️ {error}\n\n"
+                "👇 Пришлите адрес <b>USDT TRC-20</b> ещё раз "
+                "или нажмите <b>«Указать позже»</b>.",
+                parse_mode="HTML",
+                reply_markup=client_skip_address_kb(),
+            )
+            return
     data = await state.get_data()
     amount = float(data["amount_rub"])
     user = message.from_user
@@ -349,7 +372,10 @@ async def _orders_page(
     active = await db.list_client_orders(client_tg_id, statuses=ACTIVE_STATUSES)
     total = await db.count_client_orders(client_tg_id, statuses=CLOSED_STATUSES)
     if not active and total == 0:
-        return "Заявок пока нет. Нажмите «Обменять RUB → USDT».", None
+        return (
+            "📋 <b>Заявок пока нет</b>\n"
+            "Нажмите «Обменять RUB → USDT», чтобы создать первую."
+        ), None
     pages = max(1, (total + ORDERS_PAGE_SIZE - 1) // ORDERS_PAGE_SIZE)
     page = max(0, min(page, pages - 1))
     history = await db.list_client_orders(
@@ -517,7 +543,7 @@ async def client_cancel_yes(
         return
     try:
         order = await orders.cancel(
-            order, reason="Отменена клиентом", by_tg_id=callback.from_user.id
+            order, reason=CLIENT_CANCEL_REASON, by_tg_id=callback.from_user.id
         )
     except OrderError as exc:
         # Например, статус успел смениться — показываем актуальную карточку
@@ -565,9 +591,65 @@ def _video_from_message(message: Message) -> tuple[str, str] | None:
     return None
 
 
+PDF_KEYS = ("pdf_file_id", "pdf_file_unique_id", "pdf_filename", "pdf_mime")
+
+
+def saved_pdf(order) -> dict | None:
+    """
+    PDF-чек, который клиент уже прислал, но заявка ещё ждёт видео / решения
+    оператора. Хранится в заявке (extra.pending_pdf) — второй раз не просим.
+    """
+    if order is None or order.status != OrderStatus.AWAITING_PAYMENT:
+        return None
+    pdf = (order.extra or {}).get("pending_pdf")
+    if isinstance(pdf, dict) and all(pdf.get(k) for k in PDF_KEYS):
+        return {k: pdf[k] for k in PDF_KEYS}
+    return None
+
+
+def _pdf_prompt(order) -> str:
+    if not _video_required(order):
+        return (
+            f"📄 <b>{order.public_id}</b> · {fmt_rub(order.amount_rub)} ₽\n"
+            "Пришлите <b>чек в формате PDF</b>.\n" + PDF_HINT
+        )
+    return (
+        f"📄 <b>{order.public_id}</b> · {fmt_rub(order.amount_rub)} ₽\n"
+        "Шаг 1 из 2 — пришлите <b>чек в формате PDF</b>.\n"
+        + PDF_HINT
+        + "\n\nПосле чека попросим видео перевода."
+    )
+
+
+def _video_prompt(*, saved: bool, warned: bool = False) -> str:
+    head = (
+        "✅ Чек уже получен — присылать его заново не нужно.\n\n"
+        if saved
+        else "✅ Чек получен.\n\n"
+    )
+    if warned:
+        head += (
+            "⚠️ В прошлый раз мы приняли оплату без видео в виде исключения — "
+            "в этот раз без видео подтвердить оплату не сможем.\n\n"
+        )
+    return (
+        head
+        + "🎥 Шаг 2 из 2 — <b>видео перевода</b>.\n"
+        "Пришлите запись экрана, на которой видно весь перевод: вход "
+        "в приложение банка, ввод реквизитов и экран успешной оплаты.\n\n"
+        "Это помогает нам быстрее подтвердить оплату и защищает от ошибок "
+        "и мошенничества."
+    )
+
+
 @router.callback_query(F.data.startswith("client:upload:"))
 async def client_upload_start(
-    callback: CallbackQuery, state: FSMContext, db: Database
+    callback: CallbackQuery,
+    state: FSMContext,
+    db: Database,
+    orders: OrderService,
+    bot: Bot,
+    settings: Settings,
 ) -> None:
     order_id = int(callback.data.split(":")[-1])  # type: ignore[union-attr]
     order = await db.get_order_by_id(order_id)
@@ -580,16 +662,45 @@ async def client_upload_start(
     }:
         await callback.answer("Сейчас чек загрузить нельзя", show_alert=True)
         return
-    await state.set_state(ClientUploadReceipt.waiting_file)
     await state.update_data(upload_order_id=order.id)
-    text = (
-        f"📄 <b>{order.public_id}</b> · {fmt_rub(order.amount_rub)} ₽\n"
-        "Шаг 1 из 2 — пришлите <b>чек в формате PDF</b>.\n"
-        + PDF_HINT
-        + "\n\nПосле чека попросим видео перевода."
-    )
+    pdf = saved_pdf(order)
+    if pdf is not None:
+        await callback.answer()
+        if not _video_required(order):
+            # Клиента сделали доверенным — сохранённый чек сразу на проверку
+            await _submit_receipt(
+                message=callback.message,  # type: ignore[arg-type]
+                state=state, orders=orders, bot=bot, settings=settings,
+                order=order, pdf=pdf, video=None,
+            )
+            return
+        await state.update_data(**pdf)
+        await state.set_state(ClientUploadReceipt.waiting_video)
+        await callback.message.answer(  # type: ignore[union-attr]
+            _video_prompt(saved=True, warned=bool((order.extra or {}).get("video_warned_after"))),
+            parse_mode="HTML",
+            reply_markup=no_video_kb(replace_pdf=True),
+        )
+        return
+    await state.set_state(ClientUploadReceipt.waiting_file)
     await callback.message.answer(  # type: ignore[union-attr]
-        text, parse_mode="HTML", reply_markup=upload_back_kb()
+        _pdf_prompt(order), parse_mode="HTML", reply_markup=upload_back_kb()
+    )
+    await callback.answer()
+
+
+@router.callback_query(ClientUploadReceipt.waiting_video, F.data == "client:repdf")
+async def client_replace_pdf(callback: CallbackQuery, state: FSMContext, db: Database) -> None:
+    """«🔄 Прислать другой чек» — вместо сохранённого."""
+    data = await state.get_data()
+    order = await db.get_order_by_id(int(data["upload_order_id"]))
+    if order is None or callback.from_user.id != order.client_tg_id:
+        await state.clear()
+        await callback.answer("Заявка не найдена", show_alert=True)
+        return
+    await state.set_state(ClientUploadReceipt.waiting_file)
+    await callback.message.answer(  # type: ignore[union-attr]
+        _pdf_prompt(order), parse_mode="HTML", reply_markup=upload_back_kb()
     )
     await callback.answer()
 
@@ -613,6 +724,13 @@ async def client_upload_file(
     if doc is None or not _is_pdf(doc):
         await client_upload_wrong(message)
         return
+    if (doc.file_size or 0) > MAX_RECEIPT_BYTES:
+        await message.answer(
+            "Файл слишком большой для чека. Пришлите PDF-чек из приложения банка — "
+            "обычно он весит меньше 1 МБ.",
+            reply_markup=upload_back_kb(),
+        )
+        return
 
     pdf = {
         "pdf_file_id": doc.file_id,
@@ -620,16 +738,22 @@ async def client_upload_file(
         "pdf_filename": doc.file_name or "receipt.pdf",
         "pdf_mime": doc.mime_type or "application/pdf",
     }
-    # Чек запомнили, теперь просим видео перевода (кнопка «Нет видео» — если его нет)
+    # Чек запомнили — и в диалоге, и в заявке (переживёт уход к оператору и перезапуск
+    # бота: второй раз не попросим). Теперь видео перевода (или «Нет видео»).
     await state.update_data(**pdf)
+    if not _video_required(order):
+        await _submit_receipt(
+            message=message, state=state, orders=orders, bot=bot, settings=settings,
+            order=order, pdf=pdf, video=None,
+        )
+        return
+    if order.status == OrderStatus.AWAITING_PAYMENT:
+        extra = dict(order.extra or {})
+        extra["pending_pdf"] = pdf
+        order = await db.update_fields(order.id, extra=extra)
     await state.set_state(ClientUploadReceipt.waiting_video)
     await message.answer(
-        "✅ Чек получен.\n\n"
-        "🎥 Шаг 2 из 2 — <b>видео перевода</b>.\n"
-        "Пришлите запись экрана, на которой видно весь перевод: вход "
-        "в приложение банка, ввод реквизитов и экран успешной оплаты.\n\n"
-        "Это помогает нам быстрее подтвердить оплату и защищает от ошибок "
-        "и мошенничества.",
+        _video_prompt(saved=False, warned=bool((order.extra or {}).get("video_warned_after"))),
         parse_mode="HTML",
         reply_markup=no_video_kb(),
     )
@@ -657,8 +781,14 @@ async def client_no_video(
         await callback.answer("Заявка не найдена", show_alert=True)
         return
     await callback.answer()
+    pdf = _pdf_from(data, order)
+    if pdf is None:
+        await state.set_state(ClientUploadReceipt.waiting_file)
+        await callback.message.answer(  # type: ignore[union-attr]
+            _pdf_prompt(order), parse_mode="HTML", reply_markup=upload_back_kb()
+        )
+        return
     if not _video_required(order):
-        pdf = {k: data[k] for k in ("pdf_file_id", "pdf_file_unique_id", "pdf_filename", "pdf_mime")}
         await _submit_receipt(
             message=callback.message,  # type: ignore[arg-type]
             state=state, orders=orders, bot=bot, settings=settings,
@@ -666,20 +796,38 @@ async def client_no_video(
         )
         return
 
-    # Не доверенный: пометка для сотрудников + отправляем к оператору
+    # Не доверенный: чек сохранён в заявке, пометка для сотрудников, клиента — к оператору.
+    # Диалог загрузки закрываем: следующие сообщения клиента идут оператору.
     extra = dict(order.extra or {})
     extra["no_video"] = True
+    extra["pending_pdf"] = pdf
     order = await db.update_fields(order.id, extra=extra)
-    await panel.sync(order)
+    await state.clear()
+    # Саппорту в тему: событие + сам чек, карточка с кнопками — вниз
+    await panel.no_video_notice(order)
+    saved = (
+        "✅ Ваш чек сохранён — присылать его заново не придётся.\n"
+        "Если видео найдётся — откройте заявку и нажмите «Я оплатил», "
+        "бот сразу попросит только видео."
+    )
+    if chat_with_bot(settings):
+        await callback.message.answer(  # type: ignore[union-attr]
+            "Без видео перевода мы не можем подтвердить оплату автоматически.\n\n"
+            "💬 Напишите оператору <b>прямо сюда, в этот чат</b> — он ответит здесь.\n\n"
+            + saved,
+            parse_mode="HTML",
+            reply_markup=no_video_support_kb(order.id),
+        )
+        return
     contact = settings.support_contact
     who = f"оператору @{contact}" if contact else "в поддержку"
     await callback.message.answer(  # type: ignore[union-attr]
         "Без видео перевода мы не можем подтвердить оплату автоматически.\n\n"
         f"Напишите, пожалуйста, {who} и укажите номер заявки "
         f"<b>{order.public_id}</b> — оператор поможет.\n\n"
-        "Если видео всё-таки есть, просто пришлите его сюда.",
+        + saved,
         parse_mode="HTML",
-        reply_markup=support_contact_kb(contact),
+        reply_markup=no_video_support_kb(order.id, contact),
     )
 
 
@@ -695,8 +843,8 @@ async def client_upload_video(
     video = _video_from_message(message)
     if video is None:
         await message.answer(
-            "Пришлите, пожалуйста, <b>видео перевода</b> — запись экрана "
-            "из приложения банка.",
+            "Нужно <b>видео перевода</b> — запись экрана из приложения банка. "
+            "Если видео нет, нажмите «🚫 Нет видео».",
             parse_mode="HTML",
             reply_markup=no_video_kb(),
         )
@@ -707,11 +855,22 @@ async def client_upload_video(
         await state.clear()
         await message.answer("Заявка не найдена.")
         return
-    pdf = {k: data[k] for k in ("pdf_file_id", "pdf_file_unique_id", "pdf_filename", "pdf_mime")}
+    pdf = _pdf_from(data, order)
+    if pdf is None:
+        await state.set_state(ClientUploadReceipt.waiting_file)
+        await message.answer(_pdf_prompt(order), parse_mode="HTML", reply_markup=upload_back_kb())
+        return
     await _submit_receipt(
         message=message, state=state, orders=orders, bot=bot, settings=settings,
         order=order, pdf=pdf, video=video,
     )
+
+
+def _pdf_from(data: dict, order) -> dict | None:
+    """Чек из диалога загрузки, а если его там нет — сохранённый в заявке."""
+    if all(data.get(k) for k in PDF_KEYS):
+        return {k: data[k] for k in PDF_KEYS}
+    return saved_pdf(order)
 
 
 async def _submit_receipt(
@@ -726,18 +885,12 @@ async def _submit_receipt(
     video: tuple[str, str] | None,
 ) -> None:
     """Скачать PDF, отправить на автопроверку, показать клиенту результат."""
-    from io import BytesIO
-
-    buffer = await bot.download(pdf["pdf_file_id"])
-    if buffer is None:
+    file_bytes = await _download(bot, pdf["pdf_file_id"])
+    if file_bytes is None:
         await message.answer("Не удалось скачать файл из Telegram. Пришлите чек ещё раз.")
         return
-    if isinstance(buffer, BytesIO):
-        file_bytes = buffer.getvalue()
-    else:
-        file_bytes = buffer.read() if hasattr(buffer, "read") else bytes(buffer)
 
-    wait_msg = await message.answer("Чек получен, запускаю автопроверку…")
+    wait_msg = await message.answer("⏳ Проверяем чек — это займёт несколько секунд…", parse_mode="HTML")
     try:
         order, result = await orders.submit_receipt(
             order,
@@ -768,6 +921,65 @@ async def _submit_receipt(
     await _notify_staff_receipt(bot, settings, order, result.ok, result.message)
 
 
+async def _download(bot: Bot, file_id: str) -> bytes | None:
+    from io import BytesIO
+
+    buffer = await bot.download(file_id)
+    if buffer is None:
+        return None
+    if isinstance(buffer, BytesIO):
+        return buffer.getvalue()
+    return buffer.read() if hasattr(buffer, "read") else bytes(buffer)
+
+
+async def submit_saved_receipt(
+    *,
+    bot: Bot,
+    orders: OrderService,
+    settings: Settings,
+    order,
+    client_state: FSMContext | None,
+    intro: str = "⭐ Оператор подтвердил: видео по этой заявке не нужно.",
+    warning: str = "",
+):
+    """
+    Клиента сделали доверенным, а его PDF-чек уже сохранён в заявке →
+    сразу отправляем чек на проверку и показываем клиенту новую карточку.
+    Возвращает обновлённую заявку или None (сохранённого чека нет / не вышло).
+    """
+    pdf = saved_pdf(order)
+    if pdf is None or _video_required(order):
+        return None
+    file_bytes = await _download(bot, pdf["pdf_file_id"])
+    if file_bytes is None:
+        return None
+    order, result = await orders.submit_receipt(
+        order,
+        file_id=pdf["pdf_file_id"],
+        file_unique_id=pdf["pdf_file_unique_id"],
+        file_bytes=file_bytes,
+        filename=pdf["pdf_filename"],
+        mime_type=pdf["pdf_mime"],
+    )
+    # Если клиент как раз на шаге загрузки этой заявки — закрываем его
+    if client_state is not None:
+        data = await client_state.get_data()
+        if data.get("upload_order_id") == order.id:
+            await client_state.clear()
+    try:
+        await bot.send_message(
+            order.client_tg_id,
+            # Итог проверки — в карточке ниже; сверху только что изменилось с видео
+            "\n".join(x for x in (intro, warning) if x) + "\n\n" + client_card(order),
+            parse_mode="HTML",
+            reply_markup=client_order_kb(order),
+        )
+    except Exception:
+        logger.exception("notify client about saved receipt failed for %s", order.public_id)
+    await _notify_staff_receipt(bot, settings, order, result.ok, result.message)
+    return order
+
+
 async def _notify_staff_receipt(
     bot: Bot, settings: Settings, order, ok: bool, message: str
 ) -> None:
@@ -790,8 +1002,8 @@ async def _notify_staff_receipt(
 @router.message(ClientUploadReceipt.waiting_file)
 async def client_upload_wrong(message: Message) -> None:
     await message.answer(
-        "Принимаем только <b>чек в формате PDF</b>. " + PDF_HINT
-        + " Пришлите его сюда файлом.",
+        "Нужен <b>чек в формате PDF</b> — фото и скриншоты не подходят.\n"
+        + PDF_HINT + "\nПришлите PDF сюда файлом.",
         parse_mode="HTML",
         reply_markup=upload_back_kb(),
     )

@@ -22,7 +22,7 @@ from exchange.db import Database
 from exchange.keyboards import admin_order_kb, client_order_kb, support_order_kb
 from exchange.services import OrderError, OrderService
 from exchange.handlers.client import _back_page
-from exchange.staff_panel import start_staff_input
+from exchange.staff_panel import StaffPanel, display_name, start_staff_input
 from exchange.states import SetUsdtAddress
 from exchange.statuses import OrderStatus
 
@@ -89,8 +89,29 @@ async def wallet_set_start(
         new_state=SetUsdtAddress.waiting,
         # back_page — карточку открыли из «Мои заявки»: вернём кнопку «К списку»
         data={"wallet_order_id": order.id, "back_page": _back_page(callback)},
-        text=_address_prompt(order),
+        text=(
+            _address_prompt(order)
+            if callback.from_user.id == order.client_tg_id
+            else _staff_address_prompt(order)
+        ),
         reply_markup=_back_kb(order.id),
+    )
+
+
+def _staff_address_prompt(order) -> str:
+    """Вопрос сотруднику: вписать адрес, который прислал клиент."""
+    current = (
+        f"Сейчас: <code>{escape(order.usdt_address)}</code>"
+        if order.has_usdt_address
+        else "Сейчас: не указан"
+    )
+    return (
+        f"👛 <b>Кошелёк USDT · {escape(order.public_id)}</b>\n"
+        f"{current}\n\n"
+        "Вставьте адрес, который прислал клиент (USDT TRC-20, начинается с T). "
+        "Бот проверит его на опечатки.\n"
+        "Клиенту придёт уведомление с новым адресом, а в теме останется запись, "
+        "кто и когда его сменил."
     )
 
 
@@ -119,6 +140,14 @@ async def wallet_back(
     """«Назад» — бросаем ввод адреса и показываем карточку заявки."""
     data = await state.get_data()
     await state.clear()
+    if callback.message is not None and callback.message.chat.type != "private":
+        # Ввод был в теме: карточка с кнопками там уже есть — просто закрываем вопрос
+        try:
+            await callback.message.edit_text("Ввод кошелька отменён.")  # type: ignore[union-attr]
+        except Exception:
+            pass
+        await callback.answer()
+        return
     order = await db.get_order_by_id(int(callback.data.split(":")[-1]))  # type: ignore[union-attr]
     if order is None or not _can_edit_wallet(
         settings=settings,
@@ -153,6 +182,7 @@ async def wallet_set_finish(
     orders: OrderService,
     db: Database,
     bot: Bot,
+    panel: StaffPanel,
 ) -> None:
     if message.from_user is None:
         await state.clear()
@@ -172,13 +202,15 @@ async def wallet_set_finish(
         await message.answer("Нет доступа.")
         return
 
+    old_address = order.usdt_address if order.has_usdt_address else ""
     try:
         order = await orders.set_usdt_address(
             order, usdt_address=message.text or ""
         )
     except OrderError as exc:
         await message.answer(
-            f"⚠️ {exc}\n\nПришлите адрес USDT ещё раз.",
+            f"⚠️ {exc}\n\nПришлите адрес USDT TRC-20 ещё раз.",
+            parse_mode="HTML",
             reply_markup=_back_kb(order.id),
         )
         return
@@ -186,20 +218,38 @@ async def wallet_set_finish(
     await state.clear()
 
     is_client = message.from_user.id == order.client_tg_id
-    text, kb = _card_for(order, message.from_user.id, settings, data.get("back_page"))
-    if is_client:
-        text = "👛 <b>Кошелёк сохранён</b>\n\n" + text
+    changed = old_address and old_address != order.usdt_address
+    who = "клиент" if is_client else escape(display_name(message.from_user))
+    event = (
+        f"👛 <b>{order.public_id}</b>: кошелёк {'сменил' if changed else 'указал'} {who}\n"
+        + (f"было: <code>{escape(old_address)}</code>\n" if changed else "")
+        + f"{'стало' if changed else 'адрес'}: <code>{escape(order.usdt_address)}</code>"
+    )
+    if message.chat.type != "private":
+        # Ввод в теме клиента: запись о смене — ответом здесь же, а карточку
+        # с кнопками переносим вниз — следующее действие (выплата) под рукой
+        await message.answer(event, parse_mode="HTML")
+        await panel.clients.log_event(order.client_tg_id, event)
+        await panel.sync(order, bump=True)
     else:
-        text = "Адрес USDT сохранён.\n\n" + text
+        text, kb = _card_for(order, message.from_user.id, settings, data.get("back_page"))
+        if is_client:
+            text = "👛 <b>Кошелёк сохранён</b>\n\n" + text
+        else:
+            text = "Адрес USDT сохранён.\n\n" + text
+        await message.answer(text, parse_mode="HTML", reply_markup=kb)
+        # Ввод в личке — запись о смене всё равно попадает в тему клиента
+        await panel.order_event(order, event)
 
-    await message.answer(text, parse_mode="HTML", reply_markup=kb)
-
-    # Если адрес внёс не клиент — уведомим клиента.
+    # Если адрес внёс не клиент — уведомим клиента: чужой адрес он заметит сразу
     if message.from_user.id != order.client_tg_id:
         try:
             await bot.send_message(
                 order.client_tg_id,
-                "👛 <b>Кошелёк для заявки указан</b>\n\n" + client_card(order),
+                f"👛 <b>Оператор {'сменил' if changed else 'указал'} кошелёк для выплаты</b>\n"
+                f"<code>{escape(order.usdt_address)}</code>\n"
+                "Если это не ваш адрес — сразу напишите в чат.\n\n"
+                + client_card(order),
                 parse_mode="HTML",
                 reply_markup=client_order_kb(order),
             )

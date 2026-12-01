@@ -76,7 +76,7 @@ umask 077
   printf 'MAX_AMOUNT_RUB=%s\n' "${MAX_AMOUNT_RUB:-150000}"
   printf 'PAYMENT_TTL_MINUTES=%s\n' "${PAYMENT_TTL_MINUTES:-30}"
   printf 'DATABASE_PATH=%s\n' "${DATABASE_PATH:-$APP_DIR/data/exchange.db}"
-  printf 'RECEIPT_PROVIDER=%s\n' "${RECEIPT_PROVIDER:-mock}"
+  printf 'RECEIPT_PROVIDER=%s\n' "${RECEIPT_PROVIDER:-local}"
 } > .env
 chmod 600 .env
 

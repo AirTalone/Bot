@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from html import escape
+
 from aiogram import F, Router
 from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.state import default_state
@@ -19,29 +21,27 @@ def help_text(settings: Settings) -> str:
     steps = (
         "<b>Как проходит обмен</b>\n"
         "1. Нажмите «Обменять RUB → USDT» и укажите сумму.\n"
-        "2. Оператор подберёт реквизиты для оплаты — обычно это несколько минут.\n"
-        "3. Включите запись экрана, переведите точную сумму по реквизитам "
-        "одним переводом и нажмите «Я оплатил».\n"
-        "4. Пришлите чек в формате PDF и видео перевода.\n"
-        "5. После проверки оплаты оператор отправит USDT на ваш кошелёк."
+        "2. Оператор подберёт реквизиты — обычно за несколько минут.\n"
+        "3. Включите запись экрана и переведите точную сумму одним переводом.\n"
+        "4. Нажмите «Я оплатил» и пришлите чек в формате PDF и видео перевода.\n"
+        "5. После проверки оплаты отправим USDT на ваш кошелёк."
     )
     faq = (
         "<b>Сколько ждать реквизиты?</b>\n"
         "Обычно несколько минут. Реквизиты придут в этот чат.\n\n"
         "<b>Сколько времени на оплату?</b>\n"
         f"{ttl} минут после получения реквизитов. Если банк задерживает платёж "
-        "или вам нужно поговорить с банком, напишите оператору: время продлят "
+        "или нужно связаться с банком — напишите оператору, он продлит время "
         f"до {settings.payment_ttl_extended_minutes} минут.\n\n"
         "<b>Перевёл не в тот банк — что делать?</b>\n"
-        "Переводите только в банк, указанный в заявке. Если перевести "
-        "в другой банк (например, в заявке Т-Банк, а перевод ушёл в Сбербанк), "
-        "деньги будут утеряны — вернуть их мы не сможем.\n\n"
+        "Переводите только в банк, указанный в заявке. Перевод в другой банк "
+        "(например, в заявке Т-Банк, а деньги ушли в Сбербанк) потеряется — "
+        "вернуть его мы не сможем.\n\n"
         "<b>Можно оплатить несколькими переводами?</b>\n"
-        "Нет. Сумма переводится строго одним платежом. Оплата частями — "
-        "грубое нарушение правил обмена, такая оплата не засчитывается. "
-        "Если это уже произошло — больше ничего не переводите и сразу "
-        "напишите оператору: укажите номер заявки и пришлите чеки всех "
-        "переводов.\n\n"
+        "Нет, только одним переводом на точную сумму — оплату частями мы не "
+        "засчитываем. Если вы уже перевели частями — больше ничего не "
+        "переводите и сразу напишите оператору: укажите номер заявки и "
+        "пришлите чеки всех переводов.\n\n"
         "<b>Какой чек нужен?</b>\n"
         "Чек в формате PDF из приложения банка: откройте перевод → "
         "«Поделиться» или «Скачать чек».\n\n"
@@ -49,8 +49,8 @@ def help_text(settings: Settings) -> str:
         "Так мы быстрее убеждаемся, что перевод сделали именно вы, и защищаем "
         "обе стороны от мошенничества. Постоянным клиентам видео не нужно.\n\n"
         "<b>Когда придут USDT?</b>\n"
-        "После того как оператор подтвердит оплату. Хеш перевода "
-        "придёт в этот чат.\n\n"
+        "Сразу после подтверждения оплаты. Ссылку на перевод пришлём "
+        "в этот чат.\n\n"
         "<b>Куда придут USDT?</b>\n"
         "На кошелёк USDT (сеть TRC-20), который вы укажете в заявке.\n\n"
         "<b>Можно ли отменить заявку?</b>\n"
@@ -81,9 +81,17 @@ def chat_with_bot(settings: Settings) -> bool:
     return settings.staff_chat_id is not None and settings.staff_topic_mode == "client"
 
 
-def welcome_text(settings: Settings, user_id: int | None, rates=None) -> str:
+def welcome_text(
+    settings: Settings, user_id: int | None, rates=None, name: str | None = None
+) -> str:
     """Приветствие / главное меню: курс и лимиты во врезке + короткие шаги."""
-    parts = ["👋 <b>Обмен RUB → USDT</b>"]
+    # 👋 и другие эмодзи становятся премиум автоматически (exchange/premium_emoji.py)
+    hello = f"Здравствуйте, {escape(name.strip())}!" if name and name.strip() else "Здравствуйте!"
+    parts = [
+        f"👋 <b>{hello}</b>\n"
+        "Поможем быстро и безопасно обменять рубли на USDT — "
+        "оператор на связи на каждом шаге."
+    ]
 
     quote_lines = []
     if rates is not None:
@@ -97,13 +105,13 @@ def welcome_text(settings: Settings, user_id: int | None, rates=None) -> str:
     parts.append("<blockquote>" + "\n".join(quote_lines) + "</blockquote>")
 
     parts.append(
-        "Как это работает:\n"
-        "1. Создаёте заявку\n"
+        "<b>Всего 4 шага</b>\n"
+        "1. Создаёте заявку — курс видите сразу\n"
         "2. Получаете реквизиты и оплачиваете\n"
         "3. Присылаете чек\n"
-        "4. Получаете USDT на кошелёк"
+        "4. Получаете USDT на свой кошелёк"
     )
-    parts.append("Нажмите «Обменять RUB → USDT», чтобы начать.")
+    parts.append("Нажмите «Обменять RUB → USDT» — и начнём 🙂")
 
     # Роль видят только сотрудники
     if user_id is not None and settings.is_admin(user_id):
@@ -111,6 +119,11 @@ def welcome_text(settings: Settings, user_id: int | None, rates=None) -> str:
     elif user_id is not None and settings.is_support(user_id):
         parts.append("<i>Ваша роль: саппорт</i>")
     return "\n\n".join(parts)
+
+
+def _first_name(user) -> str | None:
+    """Имя для приветствия (без фамилии); нет имени — просто «Здравствуйте!»."""
+    return (getattr(user, "first_name", None) or "").strip()[:32] or None
 
 
 @router.message(CommandStart(deep_link=True, magic=F.args == STAFF_DEEPLINK))
@@ -132,7 +145,7 @@ async def staff_deeplink(message: Message) -> None:
 async def cmd_start(message: Message, settings: Settings, rates) -> None:
     user_id = message.from_user.id if message.from_user else None
     await message.answer(
-        welcome_text(settings, user_id, rates),
+        welcome_text(settings, user_id, rates, name=_first_name(message.from_user)),
         reply_markup=client_main_kb(),
         parse_mode="HTML",
     )

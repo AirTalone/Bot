@@ -29,8 +29,11 @@ from exchange.db import Database
 from exchange.handlers import setup_routers
 from exchange.rates import RateService
 from exchange.rates.cryptocards import CcStore, default_cc_store_path
+from exchange.payment_reminders import send_payment_reminders
 from exchange.payment_timer import setup_payment_timer
 from exchange.receipt import build_receipt_checker
+from exchange.receipt.factory import set_alert_handler
+from exchange.premium_emoji import setup_premium_emoji
 from exchange.screen import setup_screen
 from exchange.services import OrderService
 from exchange.staff_card import stale_cancel_alert, stale_hold_alert
@@ -81,7 +84,13 @@ async def expire_loop(
         except Exception:
             logger.exception("expire_loop: payment deadline error")
 
-        # 2. Заявке больше ORDER_MAX_AGE_HOURS (8 ч): не оплачена → отмена,
+        # 2. Ждёт оплату → напоминание клиенту каждые PAYMENT_REMINDER_MINUTES
+        try:
+            await send_payment_reminders(bot, db, orders.settings)
+        except Exception:
+            logger.exception("expire_loop: payment reminders error")
+
+        # 3. Заявке больше ORDER_MAX_AGE_HOURS (8 ч): не оплачена → отмена,
         #    оплачена (чек / выплата / спор) → только алерт, один раз
         try:
             cancelled, stale = await orders.handle_stale()
@@ -152,6 +161,8 @@ async def main() -> None:
                 logger.exception("Alert to admin %s failed", admin_id)
 
     rate_service.on_alert = send_info
+    # Алерты проверки чеков (кончился баланс FraudEx, неверный ключ) — туда же
+    set_alert_handler(receipt_checker, send_info)
     await rate_service.refresh()
     order_service = OrderService(
         db=db,
@@ -186,6 +197,8 @@ async def main() -> None:
     dp.update.middleware(ContextMiddleware(ctx))
     # Каждое действие пользователя заменяет прошлое сообщение бота
     setup_screen(bot, dp)
+    # Премиум-эмодзи: если Telegram их не даёт боту — те же сообщения с обычными
+    setup_premium_emoji(bot)
     # Таймер «Осталось N мин» на карточке оплаты обновляется сам
     payment_timer = setup_payment_timer(bot, db)
     setup_routers(dp)
@@ -220,7 +233,12 @@ async def main() -> None:
         me.username,
         snap.client,
         snap.mode,
-        settings.receipt_provider,
+        settings.receipt_provider
+        + (
+            f"+{receipt_checker.external.provider}"
+            if getattr(receipt_checker, "external", None) is not None
+            else ""
+        ),
         settings.database_path,
     )
     try:

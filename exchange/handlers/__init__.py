@@ -8,6 +8,7 @@ from exchange.handlers import (
     client,
     client_chat,
     common,
+    emoji_tools,
     fallback,
     staff,
     support,
@@ -40,6 +41,8 @@ def setup_routers(dp: Dispatcher) -> None:
     dp.include_router(staff.router)
     # /cc и /cctoken — раньше всех: работают в любом состоянии диалога
     dp.include_router(cc_admin.router)
+    # /emoji — ID премиум-эмодзи и стикеров (админ, личка)
+    dp.include_router(emoji_tools.router)
     # Ответы сотрудников из темы клиента → клиенту (группа-форум).
     # Пока сотрудник вводит что-то в теме, его сообщения идут дальше — в support/admin/wallet
     dp.include_router(client_chat.router)

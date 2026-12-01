@@ -45,7 +45,8 @@ from exchange.config import Settings
 from exchange.db import Database
 from exchange.keyboards import staff_card_kb
 from exchange.models import Order, utcnow
-from exchange.staff_card import staff_card
+from exchange.staff_card import _check_problems, staff_card
+from exchange.tron import txid_link
 from exchange.statuses import OrderStatus
 
 logger = logging.getLogger(__name__)
@@ -105,9 +106,9 @@ def status_event_text(order: Order, now: datetime | None = None) -> str:
     elif order.status == OrderStatus.DISPUTED and order.support_note:
         details = f"Причина: {escape(order.support_note)}"
     elif order.status == OrderStatus.RECEIPT_REJECTED and order.receipt_check_message:
-        details = escape(order.receipt_check_message)
+        details = escape(" · ".join(_check_problems(order.receipt_check_message)))
     elif order.status == OrderStatus.COMPLETED and order.payout_txid:
-        details = f"TxID: <code>{escape(order.payout_txid)}</code>"
+        details = f"🔗 Перевод: {txid_link(order.payout_txid)}"
     return f"{text}\n{details}" if details else text
 
 
@@ -167,15 +168,18 @@ class StaffPanel:
             self._forum = bool(getattr(chat, "is_forum", False))
         return self._forum
 
-    async def sync(self, order: Order) -> None:
-        """Создать / обновить карточку (или тему) заявки в группе."""
+    async def sync(self, order: Order, *, bump: bool = False) -> None:
+        """
+        Создать / обновить карточку (или тему) заявки в группе.
+        bump=True — в теме клиента перенести карточку с кнопками вниз (после ввода в теме).
+        """
         if not self.enabled:
             return
         async with self._locks[order.id]:
             if await self.topics_enabled():
                 try:
                     if self.settings.staff_topic_mode == "client":
-                        await self._sync_client_topic(order)
+                        await self._sync_client_topic(order, force_bump=bump)
                     else:
                         await self._sync_topic(order)
                     return
@@ -189,7 +193,7 @@ class StaffPanel:
 
     # ----- Режим «тема на клиента» -----
 
-    async def _sync_client_topic(self, order: Order) -> None:
+    async def _sync_client_topic(self, order: Order, *, force_bump: bool = False) -> None:
         """
         Заявка в теме клиента: закреплённая карточка с кнопками (правится на месте),
         история статусов, кто взял, чек и видео. Значок в названии темы — статус.
@@ -224,9 +228,14 @@ class StaffPanel:
                 f"{order.status_label}",
             )
 
-        # 1. Карточка
+        # 1. Карточка. Нужно действие сотрудника (чек пришёл, выплата…) — карточку
+        # с кнопками переносим вниз, под событие и чек (шаг 4); иначе правим на месте
         status_changed = card is not None and card[2] != order.status.value
-        await self._topic_card(order, chat_id, thread, text, kb, card)
+        bump = card is not None and (
+            force_bump or (status_changed and order.status in ATTENTION_STATUSES)
+        )
+        if not bump:
+            await self._topic_card(order, chat_id, thread, text, kb, card)
 
         # 2. История
         if status_changed:
@@ -253,9 +262,22 @@ class StaffPanel:
             await self._post_video(order, chat_id, thread, video_id)
             await self.db.update_client_order_post(order.id, video_posted=video_id)
 
-        # 4. Значок статуса в названии темы; закрытая заявка — карточку открепить
+        # 4. Карточка вниз: старую удаляем (закреп снимается сам), новую — последней
+        if bump:
+            if card is not None and card[0] == chat_id:
+                await self._delete(card[0], card[1])
+            await self._topic_card(order, chat_id, thread, text, kb, None)
+
+        # 5. Значок статуса в названии темы; закрытая заявка — карточку открепить
+        # Значок темы: статус активной заявки клиента; нет активной — итог последней
+        # (❌ отменена, ✅ завершена, ⌛ истекла), чтобы в списке тем было видно, чем кончилось
         closed = order.status in TOPIC_CLOSED_STATUSES
-        icon = NO_ORDER_ICON if closed else TOPIC_ICONS.get(order.status, "•")
+        if closed:
+            active = await self.db.active_client_order(order.client_tg_id)
+            shown = active if active is not None and active.id != order.id else order
+        else:
+            shown = order
+        icon = TOPIC_ICONS.get(shown.status, NO_ORDER_ICON)
         await self.clients.set_icon(order.client_tg_id, icon)
         if closed and status_changed:
             saved = await self.db.get_staff_card(order.id)
@@ -389,10 +411,13 @@ class StaffPanel:
             "pin card",
         )
 
-    async def _post_receipt(self, order: Order, chat_id: int, thread: int) -> None:
+    async def _post_receipt(
+        self, order: Order, chat_id: int, thread: int,
+        *, file_id: str | None = None, caption: str | None = None,
+    ) -> None:
         """PDF-чек в тему, переименованный в EX-XXXXXX_25000.pdf."""
-        caption = f"📄 Чек {order.public_id} · {fmt_rub(order.amount_rub)} ₽"
-        file_id = order.receipt_file_id
+        caption = caption or f"📄 Чек {order.public_id} · {fmt_rub(order.amount_rub)} ₽"
+        file_id = file_id or order.receipt_file_id
         try:
             buffer = await self.bot.download(file_id)
             data = buffer.getvalue() if buffer is not None else b""
@@ -435,6 +460,62 @@ class StaffPanel:
                 chat_id, file_id, caption=caption, message_thread_id=thread
             )
         await self._safe(call, "send video")
+
+    async def no_video_notice(self, order: Order) -> None:
+        """
+        Клиент нажал «🚫 Нет видео»: в теме клиента — строка-событие и сам PDF-чек
+        (ещё не проверенный), карточка с кнопками «Принять без видео (разово)» /
+        «Сделать доверенным» переезжает вниз. Без тем — просто обновляем карточку.
+        """
+        if not self.enabled:
+            return
+        line = (
+            f"🚫 <b>{order.public_id}</b>: клиент нажал «Нет видео» — PDF-чек сохранён, "
+            "ждёт решения.\nВ карточке ниже: «✅ Принять без видео (разово)» "
+            "или «⭐ Сделать доверенным»."
+        )
+        if self.settings.staff_topic_mode != "client" or not await self.topics_enabled():
+            await self.sync(order)
+            return
+        await self.clients.log_event(order.client_tg_id, line)
+        topic = await self.clients.ensure(order.client_tg_id, username=order.client_username)
+        if topic is None:
+            await self.sync(order)
+            return
+        thread = int(topic["thread_id"])
+        await self._post(self.chat_id, thread, line)
+        pdf = (order.extra or {}).get("pending_pdf") or {}
+        post = await self.db.get_client_order_post(order.id)
+        key = pdf.get("pdf_file_unique_id") or pdf.get("pdf_file_id")
+        if pdf.get("pdf_file_id") and post is not None and post["receipt_posted"] != key:
+            await self._post_receipt(
+                order, self.chat_id, thread, file_id=pdf["pdf_file_id"],
+                caption=(
+                    f"📄 Чек {order.public_id} · {fmt_rub(order.amount_rub)} ₽ "
+                    "· ещё не проверен (ждём решения по видео)"
+                ),
+            )
+            # Тот же файл после проверки повторно не выкладываем
+            await self.db.update_client_order_post(order.id, receipt_posted=key)
+        await self.sync(order, bump=True)
+
+    async def order_event(self, order: Order, html_text: str) -> None:
+        """Строка-событие по заявке в тему клиента + в журнал (режим «тема на клиента»)."""
+        if not self.enabled or self.settings.staff_topic_mode != "client":
+            return
+        await self.clients.log_event(order.client_tg_id, html_text)
+        if not await self.topics_enabled():
+            return
+        try:
+            await self.clients.send(
+                order.client_tg_id,
+                lambda thread: self.bot.send_message(
+                    self.chat_id, html_text, parse_mode="HTML", message_thread_id=thread
+                ),
+                username=order.client_username,
+            )
+        except Exception:
+            logger.exception("order event to topic failed for %s", order.public_id)
 
     async def _post(self, chat_id: int, thread: int, text: str) -> None:
         await self._safe(

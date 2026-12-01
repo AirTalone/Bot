@@ -25,6 +25,7 @@ class MockReceiptChecker:
         expected_amount: float,
         user_id: str,
         order_public_id: str,
+        order=None,
     ) -> ReceiptCheckResult:
         blob = f"{filename} {mime_type or ''}".lower()
         if "fail" in blob or b"FAIL_RECEIPT" in file_bytes[:2048]:

@@ -15,6 +15,7 @@ from exchange.db import Database
 from exchange.keyboards import admin_home_kb, admin_order_kb, client_order_kb
 from exchange.services import OrderError, OrderService
 from exchange.staff_panel import StaffPanel, send_receipt, start_staff_input
+from exchange.tron import txid_link
 from exchange.states import AdminPayout, SupportNote
 from exchange.statuses import ADMIN_QUEUES
 
@@ -82,7 +83,7 @@ async def admin_payout_start(
         return
     if not order.has_usdt_address:
         await callback.answer(
-            "У заявки ещё нет USDT-адреса. Сначала нажмите «Указать кошелёк USDT».",
+            "У заявки нет кошелька клиента. Сначала нажмите «👛 Кошелёк USDT».",
             show_alert=True,
         )
         return
@@ -94,7 +95,7 @@ async def admin_payout_start(
         data={"payout_order_id": order.id},
         text=f"💸 <b>{order.public_id}</b> · <code>{order.usdt_exact}</code> USDT\n"
         f"Отправьте на <code>{escape(order.usdt_address)}</code>\n"
-        f"и пришлите TxID / хеш транзакции:",
+        "и пришлите хеш транзакции или ссылку на неё в Tronscan:",
     )
 
 
@@ -122,13 +123,13 @@ async def admin_payout_finish(
             order, admin_tg_id=message.from_user.id, txid=message.text or ""
         )
     except OrderError as exc:
-        await message.answer(str(exc))
+        await message.answer(f"⚠️ {exc}")
         return
 
     await state.clear()
     done = (
         f"✅ Выплата по <b>{order.public_id}</b> зафиксирована\n"
-        f"TxID: <code>{escape(order.payout_txid or '')}</code>"
+        f"🔗 Перевод: {txid_link(order.payout_txid)}"
     )
     if panel.enabled:
         # Карточка в рабочей группе уже обновилась

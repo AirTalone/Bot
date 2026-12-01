@@ -14,6 +14,9 @@ from exchange.receipt.mock import MockReceiptChecker
 from exchange.services import OrderError, OrderService
 from exchange.statuses import OrderStatus, can_transition
 
+# Хеш транзакции Tron (64 hex) для тестов выплаты
+TEST_TXID = "69dc1480d04e182fe6c7b46c39438d8e9ec7efa1acb7200dd44f2dfb5ace23b2"
+
 
 def _settings(**overrides) -> Settings:
     base = dict(
@@ -32,6 +35,7 @@ def _settings(**overrides) -> Settings:
         payment_ttl_minutes=30,
         payment_ttl_extended_minutes=60,
         order_max_age_hours=8.0,
+        payment_reminder_minutes=10,
         receipt_provider="mock",
         receipt_api_url="",
         receipt_api_key="",
@@ -106,7 +110,7 @@ class OrderServiceTests(unittest.IsolatedAsyncioTestCase):
             client_tg_id=10,
             client_username="client",
             amount_rub=5000,
-            usdt_address="TXxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            usdt_address="TE7Ut7NwLifP2XPdtz761z57MkEWJUTu7m",
         )
         self.assertEqual(order.status, OrderStatus.AWAITING_REQUISITES)
         # static fallback: USDT_RATE_RUB + markup (100 + 1)
@@ -140,17 +144,22 @@ class OrderServiceTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(order.status, OrderStatus.AWAITING_PAYOUT)
 
         order = await self.orders.admin_complete_payout(
-            order, admin_tg_id=1, txid="0xdeadbeefcafebabe"
+            order, admin_tg_id=1, txid=TEST_TXID
         )
         self.assertEqual(order.status, OrderStatus.COMPLETED)
-        self.assertEqual(order.payout_txid, "0xdeadbeefcafebabe")
+        self.assertEqual(order.payout_txid, TEST_TXID)
+        from exchange.client_card import client_card
+
+        card = client_card(order)
+        self.assertIn(f'<a href="https://tronscan.org/#/transaction/{TEST_TXID}">', card)
+        self.assertNotIn(f"<code>{TEST_TXID}", card)
 
     async def test_receipt_fail(self) -> None:
         order = await self.orders.create_order(
             client_tg_id=11,
             client_username=None,
             amount_rub=2000,
-            usdt_address="TXyyyyyyyyyyyyyyyyyyyyyyyyyyyyy",
+            usdt_address="TQjik9eLzDbhVN47dhEKxU5azDuBM1Lawd",
         )
         order = await self.orders.assign_requisites(
             order,
@@ -179,14 +188,14 @@ class OrderServiceTests(unittest.IsolatedAsyncioTestCase):
             client_tg_id=12,
             client_username=None,
             amount_rub=3000,
-            usdt_address="TXzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+            usdt_address="TJ7QxpFMBaptYZTkiTWv2Q3rm5sB3WAmq7",
         )
         with self.assertRaises(OrderError):
             await self.orders.create_order(
                 client_tg_id=12,
                 client_username=None,
                 amount_rub=3000,
-                usdt_address="TXzzzzzzzzzzzzzzzzzzzzzzzzzzzzz",
+                usdt_address="TJ7QxpFMBaptYZTkiTWv2Q3rm5sB3WAmq7",
             )
 
     async def test_optional_wallet_later(self) -> None:
@@ -213,14 +222,14 @@ class OrderServiceTests(unittest.IsolatedAsyncioTestCase):
         order = await self.orders.support_approve(order, support_tg_id=2)
         with self.assertRaises(OrderError):
             await self.orders.admin_complete_payout(
-                order, admin_tg_id=1, txid="0xdeadbeefcafebabe"
+                order, admin_tg_id=1, txid=TEST_TXID
             )
         order = await self.orders.set_usdt_address(
-            order, usdt_address="TXaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+            order, usdt_address="TUSQzWDnJfWTmvXrQAx4Vk13LLdp1BJMgC"
         )
         self.assertTrue(order.has_usdt_address)
         order = await self.orders.admin_complete_payout(
-            order, admin_tg_id=1, txid="0xdeadbeefcafebabe"
+            order, admin_tg_id=1, txid=TEST_TXID
         )
         self.assertEqual(order.status, OrderStatus.COMPLETED)
 
@@ -808,12 +817,13 @@ class ClientCardTests(unittest.TestCase):
         )
         self.assertIn("<b>24 мин</b>", deadline_timer(order, now))
         # Реквизиты не заданы → полоска полная (10 клеток)
-        self.assertIn("▓" * 10, deadline_timer(order, now))
+        self.assertIn("Осталось <b>", deadline_timer(order, now))
+        self.assertNotIn("▓", deadline_timer(order, now))
         self.assertIn("08:23", deadline_timer(order, now))
         self.assertIn("🔥", deadline_timer(order, now + timedelta(minutes=20)))
         self.assertIn("вышло", deadline_timer(order, now + timedelta(minutes=30)))
         self.assertIn("<b>ТОЛЬКО ОДНИМ</b> переводом", client_card(order))
-        self.assertIn("будут утеряны", client_card(order))
+        self.assertIn("потеряется", client_card(order))
         # У нас «Тинькофф», клиент видит «Т-Банк»
         tbank = self._order(
             OrderStatus.AWAITING_PAYMENT, requisites_bank="Тинькофф",
@@ -828,7 +838,7 @@ class ClientCardTests(unittest.TestCase):
         self.assertEqual(client_bank_name("Сбер"), "Сбербанк")
         self.assertEqual(client_bank_name("Т-Банк"), "Т-Банк")
         self.assertEqual(client_bank_name(""), "")
-        self.assertIn("грубое нарушение", client_card(order))
+        self.assertIn("оплату частями мы не засчитываем", client_card(order))
         self.assertIn("РЕКВИЗИТЫ · СБП", client_card(order))
 
     def test_payment_timer_finds_pay_button(self) -> None:
@@ -844,11 +854,14 @@ class ClientCardTests(unittest.TestCase):
         from exchange.client_card import client_card
 
         order = self._order(
-            OrderStatus.CANCELLED, cancel_reason="Отменена клиентом (by 123456)"
+            OrderStatus.CANCELLED, cancel_reason="Курс изменился (by 123456)"
         )
         text = client_card(order)
-        self.assertIn("Отменена клиентом", text)
+        self.assertIn("Причина: Курс изменился", text)
         self.assertNotIn("123456", text)
+        # Клиент отменил сам — строку «Причина» не показываем
+        text = client_card(self._order(OrderStatus.CANCELLED, cancel_reason="Отменена клиентом"))
+        self.assertNotIn("Причина", text)
 
 
 class RequisitesCheckTests(unittest.TestCase):
@@ -1007,7 +1020,7 @@ class StaffPanelTests(unittest.IsolatedAsyncioTestCase):
     async def test_card_lifecycle(self) -> None:
         order = await self.orders.create_order(
             client_tg_id=10, client_username="c", amount_rub=5000,
-            usdt_address="TXxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+            usdt_address="TE7Ut7NwLifP2XPdtz761z57MkEWJUTu7m",
         )
         # Новая заявка → карточка в группе с кнопкой «Взять»
         kind, chat, mid, text, kb = self.calls[-1]
@@ -1294,6 +1307,46 @@ class ClientTopicsTests(unittest.IsolatedAsyncioTestCase):
     def _of(self, kind):
         return [c for c in self.calls if c[0] == kind]
 
+    async def test_no_video_notice_in_client_topic(self) -> None:
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        order = await self.orders.assign_requisites(
+            order, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7900")
+        )
+        old_card = (await self.db.get_staff_card(order.id))[1]
+        pdf = {"pdf_file_id": "pdf1", "pdf_file_unique_id": "u1",
+               "pdf_filename": "чек.pdf", "pdf_mime": "application/pdf"}
+        order = await self.db.update_fields(
+            order.id, extra={**order.extra, "no_video": True, "pending_pdf": pdf}
+        )
+        start = len(self.calls)
+        await self.panel.no_video_notice(order)
+        new = self.calls[start:]
+
+        # 1. Событие в теме клиента
+        notice = [c for c in new if c[0] == "send" and "Нет видео" in c[4]]
+        self.assertEqual(len(notice), 1)
+        self.assertEqual(notice[0][2], 77)
+        # 2. Сам PDF-чек — следом
+        self.assertEqual([c for c in new if c[0] == "doc"], [("doc", 77, f"{order.public_id}_25000.pdf")])
+        # 3. Карточка с кнопками — вниз, последней
+        self.assertIn(("delete", old_card), new)
+        cards = [c for c in new if c[0] == "send" and "━" in c[4]]
+        self.assertGreater(new.index(cards[-1]), new.index(notice[0]))
+        self.assertIn("у клиента нет видео", cards[-1][4])
+        # В журнале переписки
+        log = await self.db.list_chat_log(10)
+        self.assertTrue(any("Нет видео" in r["text"] for r in log))
+
+        # Тот же чек после «Принять без видео» в тему второй раз не выкладывается
+        order = await self.orders.waive_video_once(order, by_tg_id=2)
+        await self.orders.submit_receipt(
+            order, file_id="pdf1", file_unique_id="u1", file_bytes=b"ok",
+            filename="чек.pdf", mime_type="application/pdf",
+        )
+        self.assertEqual(len(self._of("doc")), 1)
+
     async def test_orders_live_in_one_client_topic(self) -> None:
         order = await self.orders.create_order(
             client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
@@ -1324,12 +1377,19 @@ class ClientTopicsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(self._of("doc"), [("doc", 77, f"{public}_25000.pdf")])
         self.assertEqual(self._of("video"), [("video", 77, "vid1")])
+        # Нужно действие сотрудника → карточка с кнопками переехала вниз, под чек и видео
+        self.assertIn(("delete", card[3]), self.calls)
+        names = [c[0] for c in self.calls]
+        last_card = [c for c in self._of("send") if public in c[4] and "━" in c[4]][-1]
+        self.assertGreater(self.calls.index(last_card), names.index("video"))
+        self.assertIn(("pin", last_card[3]), self.calls)
         await self.panel.sync(order)
         self.assertEqual(len(self._of("doc")), 1)  # не дублируется
 
         await self.orders.cancel(order, reason="тест")
-        self.assertIn(("rename", 77, "💬 @c"), self.calls)
-        self.assertIn(("unpin", card[3]), self.calls)
+        # Нет активной заявки — значок показывает итог последней
+        self.assertIn(("rename", 77, "❌ @c"), self.calls)
+        self.assertIn(("unpin", last_card[3]), self.calls)
         self.assertEqual(self._of("close"), [])  # тема клиента не закрывается
 
         # Следующая заявка того же клиента — в ту же тему, новая карточка
@@ -1338,7 +1398,7 @@ class ClientTopicsTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(self._of("topic")), 1)
         self.assertTrue(all(c[2] == 77 for c in self._of("send")))
-        self.assertEqual(len(self._of("pin")), 2)
+        self.assertEqual(len(self._of("pin")), 3)  # 1-я заявка, она же после переноса, 2-я
 
         # Всё попало в журнал
         log = await self.db.list_chat_log(10)
@@ -1763,6 +1823,149 @@ class TopicInputIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self._sent(10)[-1].text.startswith("💬 <b>Поддержка</b>"))  # снова переписка
         self.assertEqual((await self.db.get_order_by_id(order.id)).rate, order.rate)
 
+    async def test_wallet_in_topic_no_duplicate_card(self) -> None:
+        from aiogram.methods import DeleteMessage
+
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        card_id = (await self.db.get_staff_card(order.id))[1]
+        await self._feed(1, data=f"wallet:set:{order.id}")  # админ, кнопка в теме
+        self.assertIn("Вставьте адрес, который прислал клиент", self._sent(self.GROUP)[-1].text)
+        before = len(self._sent(self.GROUP))
+        await self._feed(1, text="TDGFSGMSriVkwGS6ocWV17NT3K7dzTdUfB")
+
+        new = self._sent(self.GROUP)[before:]
+        self.assertIn(f"<b>{order.public_id}</b>: кошелёк указал @s1", new[0].text)
+        self.assertIsNone(new[0].reply_markup)  # без второй копии карточки и кнопок
+        # Карточка с кнопками переехала вниз: старая удалена, новая — последней
+        self.assertTrue(any(isinstance(m, DeleteMessage) and m.message_id == card_id
+                            for m in self.calls))
+        self.assertIn(order.public_id, new[-1].text)
+        self.assertIsNotNone(new[-1].reply_markup)
+        order = await self.db.get_order_by_id(order.id)
+        self.assertEqual(order.usdt_address, "TDGFSGMSriVkwGS6ocWV17NT3K7dzTdUfB")
+        # Клиенту пришло уведомление с адресом
+        self.assertIn("Оператор указал кошелёк", self._sent(10)[-1].text)
+        self.assertIn("TDGFSGMSriVkwGS6ocWV17NT3K7dzTdUfB", self._sent(10)[-1].text)
+
+        # Смена адреса: в теме — кто сменил, было → стало; вопрос — для сотрудника
+        await self._feed(1, data=f"wallet:set:{order.id}")
+        self.assertIn("Вставьте адрес, который прислал клиент", self._sent(self.GROUP)[-1].text)
+        await self._feed(1, text="TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t")
+        event = [m.text for m in self._sent(self.GROUP) if "кошелёк сменил" in (m.text or "")][-1]
+        self.assertIn("было: <code>TDGFSGMSriVkwGS6ocWV17NT3K7dzTdUfB</code>", event)
+        self.assertIn("стало: <code>TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t</code>", event)
+        self.assertIn("Оператор сменил кошелёк", self._sent(10)[-1].text)
+        log = await self.db.list_chat_log(10)
+        self.assertTrue(any("кошелёк сменил" in r["text"] for r in log))
+
+
+class PaymentReminderTests(unittest.IsolatedAsyncioTestCase):
+    """Пока заявка ждёт оплату — напоминание клиенту каждые 10 минут."""
+
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.settings = _settings(database_path=db_path)
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.orders = OrderService(
+            db=self.db, settings=self.settings, receipt_checker=MockReceiptChecker()
+        )
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        self.order = await self.orders.assign_requisites(
+            order, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7900")
+        )
+        self.t0 = self.order.requisites_at
+
+        calls = self.calls = []
+        blocked = self.blocked = set()
+
+        class FakeBot:
+            async def send_message(self, chat_id, text, **kw):
+                from types import SimpleNamespace
+
+                from aiogram.exceptions import TelegramForbiddenError
+
+                if chat_id in blocked:
+                    raise TelegramForbiddenError(method=None, message="Forbidden: blocked")
+                mid = 100 + len(calls)
+                calls.append(("send", chat_id, mid, text, kw.get("reply_markup")))
+                return SimpleNamespace(message_id=mid)
+
+            async def delete_message(self, chat_id, message_id):
+                calls.append(("delete", chat_id, message_id))
+
+        self.bot = FakeBot()
+
+    async def asyncTearDown(self) -> None:
+        await self.db.close()
+        self.tmp.cleanup()
+
+    async def _run(self, minutes: float):
+        from datetime import timedelta
+
+        from exchange.payment_reminders import send_payment_reminders
+
+        return await send_payment_reminders(
+            self.bot, self.db, self.settings, now=self.t0 + timedelta(minutes=minutes)
+        )
+
+    def _sends(self):
+        return [c for c in self.calls if c[0] == "send"]
+
+    async def test_every_ten_minutes_until_deadline(self) -> None:
+        self.assertEqual(await self._run(5), [])  # рано
+        self.assertEqual(len(await self._run(10)), 1)
+        first = self._sends()[-1]
+        self.assertEqual(first[1], 10)
+        self.assertIn("Осталось 20 мин на оплату", first[3])
+        self.assertIn(self.order.public_id, first[3])
+        button = first[4].inline_keyboard[0][0]
+        self.assertEqual(button.callback_data, f"client:open:{self.order.id}:0")
+
+        self.assertEqual(await self._run(15), [])  # 5 мин после прошлого — рано
+        self.assertEqual(len(await self._run(20)), 1)
+        self.assertIn("Осталось 10 мин", self._sends()[-1][3])
+        self.assertIn(("delete", 10, first[2]), self.calls)  # прошлое удалено
+
+        self.assertEqual(await self._run(29), [])  # до конца < 2 мин — не тревожим
+        self.assertEqual(len(self._sends()), 2)
+
+        # Срок продлили до 60 мин — напоминания продолжаются
+        await self.orders.extend_payment(self.order, support_tg_id=2)
+        self.assertEqual(len(await self._run(30)), 1)
+        self.assertIn("Осталось 30 мин", self._sends()[-1][3])
+
+    async def test_stops_after_receipt_and_when_disabled(self) -> None:
+        from dataclasses import replace
+
+        await self.orders.submit_receipt(
+            self.order, file_id="pdf1", file_unique_id="u1", file_bytes=b"ok",
+            filename="чек.pdf", mime_type="application/pdf",
+        )
+        self.assertEqual(await self._run(10), [])
+
+        order = await self.orders.create_order(
+            client_tg_id=11, client_username="d", amount_rub=5000, usdt_address="",
+        )
+        await self.orders.assign_requisites(
+            order, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7901")
+        )
+        self.settings = replace(self.settings, payment_reminder_minutes=0)
+        self.assertEqual(await self._run(60 * 24), [])
+        self.assertEqual(self._sends(), [])
+
+    async def test_blocked_client_not_retried_every_minute(self) -> None:
+        self.blocked.add(10)
+        self.assertEqual(await self._run(10), [])
+        order = await self.db.get_order_by_id(self.order.id)
+        self.assertIn("reminder_at", order.extra)  # время отмечено — следующая попытка через 10 мин
+        self.assertEqual(await self._run(11), [])
+
 
 class StatsTests(unittest.IsolatedAsyncioTestCase):
     async def test_stats_text(self) -> None:
@@ -1777,7 +1980,7 @@ class StatsTests(unittest.IsolatedAsyncioTestCase):
             )
             o = await orders.create_order(
                 client_tg_id=1, client_username=None, amount_rub=10000,
-                usdt_address="TXxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+                usdt_address="TE7Ut7NwLifP2XPdtz761z57MkEWJUTu7m",
             )
             # Завершённая заявка с известной себестоимостью
             await db.update_fields(
@@ -2107,7 +2310,7 @@ class ReceiptFlowIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("чек в формате PDF", self.sent[-1])
         # Фото не принимаем
         await self._feed(40, photo=[PhotoSize(file_id="ph", file_unique_id="ph", width=1, height=1)])
-        self.assertIn("Принимаем только", self.sent[-1])
+        self.assertIn("Нужен <b>чек в формате PDF</b>", self.sent[-1])
         # PDF → просим видео
         await self._feed(40, **self._pdf())
         self.assertIn("Шаг 2 из 2", self.sent[-1])
@@ -2138,6 +2341,807 @@ class ReceiptFlowIntegrationTests(unittest.IsolatedAsyncioTestCase):
         order = await self.db.get_order_by_id(order.id)
         self.assertEqual(order.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
         self.assertIsNone(order.extra.get("payment_video_file_id"))
+
+
+class SavedReceiptTests(unittest.IsolatedAsyncioTestCase):
+    """
+    PDF-чек сохраняется в заявке: клиент нажал «Нет видео», ушёл к оператору —
+    второй раз чек не просим, а «Сделать доверенным» сразу отправляет его на проверку.
+    """
+
+    CLIENT = 10
+
+    async def asyncSetUp(self) -> None:
+        from datetime import datetime, timezone
+
+        from aiogram import Bot, Dispatcher
+        from aiogram.client.session.base import BaseSession
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.fsm.strategy import FSMStrategy
+        from aiogram.methods import GetFile, GetMe, SendMessage
+        from aiogram.types import Chat, File, Message, User
+
+        from exchange.context import AppContext, ContextMiddleware
+        from exchange.handlers import setup_routers
+        from exchange.rates import RateService
+        from exchange.screen import setup_screen
+        from exchange.staff_panel import StaffPanel
+
+        calls = self.calls = []
+
+        class FakeSession(BaseSession):
+            async def make_request(self, bot, method, timeout=None):
+                calls.append(method)
+                now = datetime.now(timezone.utc)
+                if isinstance(method, SendMessage):
+                    return Message(
+                        message_id=len(calls), date=now,
+                        chat=Chat(id=method.chat_id, type="private"), text=method.text,
+                    )
+                if isinstance(method, GetFile):
+                    return File(file_id=method.file_id, file_unique_id="u", file_path="r.pdf")
+                if isinstance(method, GetMe):
+                    return User(id=999, is_bot=True, first_name="bot", username="testbot")
+                return True
+
+            async def stream_content(self, *a, **kw):
+                yield b"%PDF-1.4 ok"
+
+            async def close(self):
+                pass
+
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        settings = _settings(database_path=db_path)
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.bot = Bot("123:abc", session=FakeSession())
+        panel = StaffPanel(self.bot, settings, self.db)
+        self.orders = OrderService(
+            db=self.db, settings=settings, receipt_checker=MockReceiptChecker(),
+            on_change=panel.sync,
+        )
+        ctx = AppContext(settings=settings, db=self.db, orders=self.orders,
+                         rates=RateService(settings), panel=panel)
+        self.dp = Dispatcher(storage=MemoryStorage(), fsm_strategy=FSMStrategy.USER_IN_TOPIC)
+        self.dp.update.middleware(ContextMiddleware(ctx))
+        setup_screen(self.bot, self.dp)
+        setup_routers(self.dp)
+        self.upd = 0
+
+        order = await self.orders.create_order(
+            client_tg_id=self.CLIENT, client_username="c", amount_rub=35000, usdt_address="",
+        )
+        self.order = await self.orders.assign_requisites(
+            order, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7900")
+        )
+
+    async def asyncTearDown(self) -> None:
+        for router in list(self.dp.sub_routers):
+            router._parent_router = None
+        self.dp.sub_routers.clear()
+        await self.db.close()
+        self.tmp.cleanup()
+
+    async def _feed(self, user_id: int, *, data: str | None = None, pdf: bool = False):
+        from datetime import datetime, timezone
+
+        from aiogram.types import CallbackQuery, Chat, Document, Message, Update, User
+
+        self.upd += 1
+        user = User(id=user_id, is_bot=False, first_name=f"U{user_id}")
+        chat = Chat(id=user_id, type="private")
+        now = datetime.now(timezone.utc)
+        if data is not None:
+            m = Message(message_id=500 + self.upd, date=now, chat=chat, text="card")
+            update = Update(update_id=self.upd, callback_query=CallbackQuery(
+                id=str(self.upd), from_user=user, chat_instance="x", message=m, data=data))
+        else:
+            doc = Document(file_id="pdf1", file_unique_id="pdfu1", file_name="чек.pdf",
+                           mime_type="application/pdf") if pdf else None
+            update = Update(update_id=self.upd, message=Message(
+                message_id=600 + self.upd, date=now, chat=chat, from_user=user,
+                document=doc, text=None if pdf else "Привет"))
+        await self.dp.feed_update(self.bot, update)
+
+    def _to_client(self):
+        from aiogram.methods import SendMessage
+
+        return [m.text for m in self.calls
+                if isinstance(m, SendMessage) and m.chat_id == self.CLIENT]
+
+    async def _pdf_then_no_video(self):
+        await self._feed(self.CLIENT, data=f"client:upload:{self.order.id}")
+        self.assertIn("Шаг 1 из 2", self._to_client()[-1])
+        await self._feed(self.CLIENT, pdf=True)
+        self.assertIn("Шаг 2 из 2", self._to_client()[-1])
+        await self._feed(self.CLIENT, data="client:novideo")
+        self.assertIn("чек сохранён", self._to_client()[-1])
+        from aiogram.methods import SendMessage
+
+        kb = [m for m in self.calls if isinstance(m, SendMessage)][-1].reply_markup
+        buttons = [b.callback_data for row in kb.inline_keyboard for b in row]
+        self.assertIn("client:orders:0", buttons)  # « К моим заявкам
+        self.assertIn(f"client:open:{self.order.id}:0", buttons)
+        order = await self.db.get_order_by_id(self.order.id)
+        self.assertEqual(order.extra["pending_pdf"]["pdf_file_id"], "pdf1")
+        self.assertTrue(order.extra["no_video"])
+        return order
+
+    async def test_receipt_not_asked_twice(self) -> None:
+        await self._pdf_then_no_video()
+        # После «Нет видео» диалог загрузки закрыт — «Привет» не просит видео
+        await self._feed(self.CLIENT)
+        self.assertNotIn("видео перевода", self._to_client()[-1])
+
+        # Снова «Я оплатил» → сразу шаг видео, чек не просим
+        await self._feed(self.CLIENT, data=f"client:upload:{self.order.id}")
+        last = self._to_client()[-1]
+        self.assertIn("Чек уже получен", last)
+        self.assertNotIn("Шаг 1 из 2", last)
+
+        # «Прислать другой чек» — можно заменить
+        await self._feed(self.CLIENT, data="client:repdf")
+        self.assertIn("Шаг 1 из 2", self._to_client()[-1])
+
+    async def test_trusted_after_no_video_submits_saved_receipt(self) -> None:
+        await self._pdf_then_no_video()
+        # Саппорт: «⭐ Сделать доверенным» → сохранённый чек сразу на проверку
+        await self._feed(2, data=f"staff:trust:{self.order.id}")
+        order = await self.db.get_order_by_id(self.order.id)
+        self.assertEqual(order.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
+        self.assertEqual(order.receipt_file_id, "pdf1")
+        self.assertNotIn("pending_pdf", order.extra)
+        self.assertNotIn("no_video", order.extra)
+        self.assertIn("видео по этой заявке не нужно", self._to_client()[-1])
+
+    async def test_trusted_then_client_opens_order(self) -> None:
+        # Доверенным сделали до «Нет видео»: клиент на шаге видео жмёт «Нет видео»
+        await self._feed(self.CLIENT, data=f"client:upload:{self.order.id}")
+        await self._feed(self.CLIENT, pdf=True)
+        await self._feed(2, data=f"staff:trust:{self.order.id}")
+        order = await self.db.get_order_by_id(self.order.id)
+        self.assertEqual(order.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
+        # Диалог загрузки у клиента закрыт — кнопка «Нет видео» больше не сработает
+        await self._feed(self.CLIENT, data="client:novideo")
+        order = await self.db.get_order_by_id(self.order.id)
+        self.assertEqual(order.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
+
+    async def test_waive_video_once_then_warn_next_time(self) -> None:
+        from exchange.client_card import client_card
+        from exchange.keyboards import staff_order_kb
+
+        await self._pdf_then_no_video()
+        order = await self.db.get_order_by_id(self.order.id)
+        buttons = [b.callback_data for row in staff_order_kb(order).inline_keyboard for b in row]
+        self.assertIn(f"staff:novideo_once:{order.id}", buttons)
+
+        # Саппорт: «✅ Принять без видео (разово)» → сохранённый чек на проверку
+        await self._feed(2, data=f"staff:novideo_once:{order.id}")
+        order = await self.db.get_order_by_id(order.id)
+        self.assertEqual(order.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
+        self.assertTrue(order.extra["video_waived_once"])
+        self.assertFalse(await self.db.is_trusted(self.CLIENT))  # не доверенный
+        self.assertIn("в этот раз проверим оплату без видео", self._to_client()[-1])
+        self.assertIn("В следующий раз", self._to_client()[-1])
+
+        # Следующая заявка клиента — предупреждение, что видео обязательно
+        await self.db.update_fields(order.id, status=OrderStatus.COMPLETED)
+        nxt = await self.orders.create_order(
+            client_tg_id=self.CLIENT, client_username="c", amount_rub=5000, usdt_address="",
+        )
+        self.assertEqual(nxt.extra["video_warned_after"], order.public_id)
+        self.assertTrue(nxt.extra["video_required"])
+        nxt = await self.orders.assign_requisites(
+            nxt, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7900")
+        )
+        self.assertIn("В прошлый раз мы приняли оплату без видео", client_card(nxt))
+        await self._feed(self.CLIENT, data=f"client:upload:{nxt.id}")
+        await self._feed(self.CLIENT, pdf=True)
+        self.assertIn("в этот раз без видео подтвердить оплату не сможем", self._to_client()[-1])
+
+    async def test_waive_before_receipt_then_only_pdf(self) -> None:
+        await self._feed(2, data=f"staff:novideo_once:{self.order.id}")
+        self.assertIn("в этот раз видео перевода не нужно", self._to_client()[-1])
+        # Клиент: «Я оплатил» → только PDF, без шага видео
+        await self._feed(self.CLIENT, data=f"client:upload:{self.order.id}")
+        self.assertNotIn("Шаг 1 из 2", self._to_client()[-1])
+        await self._feed(self.CLIENT, pdf=True)
+        order = await self.db.get_order_by_id(self.order.id)
+        self.assertEqual(order.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
+        self.assertFalse(any("Шаг 2 из 2" in t for t in self._to_client()))
+
+def _make_pdf(lines, *, producer="iText 7", creator="Bank", mod=None) -> bytes:
+    """Простой PDF с текстом (латиница/цифры) и метаданными — для тестов чтения."""
+    content = "BT /F1 11 Tf 40 800 Td 14 TL " + " ".join(
+        "(" + line.replace("(", "[").replace(")", "]") + ") '" for line in lines
+    ) + " ET"
+    mod = mod or "D:20261201122103+03'00'"
+    objs = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] "
+        "/Resources << /Font << /F1 5 0 R >> >> /Contents 4 0 R >>",
+        f"<< /Length {len(content)} >>\nstream\n{content}\nendstream",
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        f"<< /Producer ({producer}) /Creator ({creator}) "
+        f"/CreationDate (D:20261201122103+03'00') /ModDate ({mod}) >>",
+    ]
+    out = "%PDF-1.4\n"
+    offsets = []
+    for i, body in enumerate(objs, 1):
+        offsets.append(len(out.encode("latin-1")))
+        out += f"{i} 0 obj\n{body}\nendobj\n"
+    xref = len(out.encode("latin-1"))
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n"
+    out += "".join(f"{o:010d} 00000 n \n" for o in offsets)
+    out += f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R /Info 6 0 R >>\nstartxref\n{xref}\n%%EOF\n"
+    return out.encode("latin-1")
+
+
+SBER_TEXT = """СБЕР
+Чек по операции
+01.12.2026 12:21:03 (МСК)
+Операция Перевод по СБП
+ФИО получателя Иван Иванович И.
+Телефон получателя +7 (900) 123-45-67
+Банк получателя Т-Банк
+ФИО отправителя Петр Петрович П.
+Счет отправителя **** 1234
+Сумма перевода 35 000,00 ₽
+Комиссия 0,00 ₽
+Идентификатор операции A5335094419391040000060011560401
+Статус Успешно"""
+
+TBANK_TEXT = """Т-Банк
+01.12.2026
+12:21:03
+Итого 35 000 ₽
+Перевод По номеру телефона
+Статус Успешно
+Сумма 35 000 ₽
+Комиссия Без комиссии
+Отправитель Петр Петров
+Телефон получателя +7 (900) ***-**-67
+Получатель Иван И.
+Банк получателя Сбербанк
+Квитанция № 1-23-456-789-012"""
+
+ALFA_TEXT = """Альфа-Банк
+Квитанция о переводе
+Дата и время перевода 1 декабря 2026 г. 12:21
+Сумма перевода 35 000,00 RUR
+Карта отправителя 4276 55** **** 9876
+Карта получателя 2200 70** **** 4321
+Статус Выполнен
+Номер операции C821120012345678"""
+
+
+class PdfReceiptParseTests(unittest.TestCase):
+    """Своя автопроверка PDF: чтение текста чека и сверка с заявкой."""
+
+    def setUp(self) -> None:
+        from datetime import datetime, timezone
+
+        # Реквизиты выданы 01.12 12:05 МСК (09:05 UTC), сейчас 12:30 МСК
+        self.issued = datetime(2026, 12, 1, 9, 5, tzinfo=timezone.utc)
+        self.now = datetime(2026, 12, 1, 9, 30, tzinfo=timezone.utc)
+
+    def _eval(self, text, *, amount=35000, detail="+7 900 123-45-67", producer="iText"):
+        from exchange.receipt.pdf_check import PdfInfo, evaluate, normalize_text
+
+        info = PdfInfo(ok=True, text=normalize_text(text), producer=producer)
+        verdict, checks, facts = evaluate(
+            info, expected_amount=amount, requisites_detail=detail,
+            requisites_at=self.issued, now=self.now,
+        )
+        return verdict, {c.key: c for c in checks}, facts
+
+    def test_sber_receipt_passes(self) -> None:
+        verdict, checks, facts = self._eval(SBER_TEXT)
+        self.assertEqual(verdict, "passed", [c.note for c in checks.values()])
+        self.assertEqual(facts.bank, "Сбер")
+        self.assertIn("A5335094419391040000060011560401", facts.operation_ids)
+
+    def test_tbank_masked_phone_and_split_time(self) -> None:
+        verdict, checks, facts = self._eval(TBANK_TEXT)
+        self.assertEqual(verdict, "passed", [c.note for c in checks.values()])
+        self.assertTrue(facts.has_time)
+        self.assertEqual(facts.paid_at.strftime("%H:%M"), "12:21")
+
+    def test_alfa_card_transfer(self) -> None:
+        verdict, checks, _ = self._eval(ALFA_TEXT, detail="2200 7012 3456 4321")
+        self.assertEqual(verdict, "passed", [c.note for c in checks.values()])
+        # Карта отправителя не должна сойти за получателя
+        verdict, checks, _ = self._eval(ALFA_TEXT, detail="2200 7012 3456 1111")
+        self.assertEqual(checks["recipient"].verdict, "failed")
+
+    def test_wrong_amount_recipient_old_and_declined(self) -> None:
+        verdict, checks, _ = self._eval(SBER_TEXT, amount=40000)
+        self.assertEqual(verdict, "failed")
+        self.assertIn("35 000", checks["amount"].note)
+        self.assertEqual(checks["amount"].client, "сумма в чеке не совпадает с суммой заявки")
+
+        verdict, checks, _ = self._eval(SBER_TEXT, detail="+7 911 000-00-00")
+        self.assertEqual(checks["recipient"].verdict, "failed")
+
+        old = SBER_TEXT.replace("01.12.2026 12:21:03", "28.11.2026 18:00:00")
+        verdict, checks, _ = self._eval(old)
+        self.assertEqual(checks["time"].verdict, "failed")
+
+        declined = SBER_TEXT.replace("Статус Успешно", "Статус Отклонен")
+        verdict, checks, _ = self._eval(declined)
+        self.assertEqual(checks["status"].verdict, "failed")
+
+    def test_unreadable_parts_go_to_manual_review(self) -> None:
+        text = "Перевод выполнен\nСумма 35 000 ₽\n01.12.2026 12:21"
+        verdict, checks, _ = self._eval(text)  # телефона в чеке нет
+        self.assertEqual(verdict, "review")
+        self.assertEqual(checks["recipient"].verdict, "review")
+        # Другой часовой пояс (Калининград −1 ч) — не провал, а ручная проверка
+        verdict, checks, _ = self._eval(SBER_TEXT.replace("12:21:03", "11:21:03"))
+        self.assertEqual(checks["time"].verdict, "review")
+
+    def test_edited_or_printed_pdf(self) -> None:
+        verdict, checks, _ = self._eval(SBER_TEXT, producer="iLovePDF")
+        self.assertEqual(checks["file"].verdict, "failed")
+        verdict, checks, _ = self._eval(SBER_TEXT, producer="Skia/PDF m120")
+        self.assertEqual(verdict, "review")
+
+    def test_read_real_pdf_bytes(self) -> None:
+        from exchange.receipt.pdf_check import read_pdf
+
+        data = _make_pdf(["Status: Success", "Summa 35 000,00 RUB", "+7 900 123-45-67",
+                          "01.12.2026 12:21:03"])
+        info = read_pdf(data)
+        self.assertTrue(info.ok)
+        self.assertIn("35 000,00 RUB", info.text)
+        self.assertEqual(info.producer, "iText 7")
+        self.assertFalse(read_pdf(b"not a pdf").ok)
+        self.assertFalse(read_pdf(b"%PDF-1.4 broken").ok)
+
+
+class LocalReceiptCheckerTests(unittest.IsolatedAsyncioTestCase):
+    """RECEIPT_PROVIDER=local целиком: заявка → проверка → статус, повторы чеков."""
+
+    async def asyncSetUp(self) -> None:
+        from exchange.receipt.pdf_check import LocalReceiptChecker
+
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.orders = OrderService(
+            db=self.db, settings=_settings(database_path=db_path, receipt_provider="local"),
+            receipt_checker=LocalReceiptChecker(),
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.db.close()
+        self.tmp.cleanup()
+
+    async def _order(self, client: int, amount: float = 35000):
+        order = await self.orders.create_order(
+            client_tg_id=client, client_username="c", amount_rub=amount, usdt_address="",
+        )
+        return await self.orders.assign_requisites(
+            order, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7 900 123-45-67")
+        )
+
+    async def _submit(self, order, data: bytes):
+        return await self.orders.submit_receipt(
+            order, file_id="f", file_unique_id="u", file_bytes=data,
+            filename="r.pdf", mime_type="application/pdf",
+        )
+
+    async def test_checks_and_duplicates(self) -> None:
+        from exchange.models import utcnow
+
+        stamp = utcnow().astimezone(__import__("zoneinfo").ZoneInfo("Europe/Moscow"))
+        pdf = _make_pdf([
+            "Status: Success", "Summa 35 000,00 RUB", "Telefon +7 900 123-45-67",
+            stamp.strftime("%d.%m.%Y %H:%M:%S"), "Nomer operacii A5335094419391040000060011560401",
+        ])
+        first = await self._order(10)
+        order, result = await self._submit(first, pdf)
+        self.assertEqual(result.status, "passed", result.message)
+        self.assertEqual(order.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
+
+        # Тот же чек — в другой заявке другого клиента
+        second = await self._order(11)
+        order, result = await self._submit(second, pdf)
+        self.assertEqual(result.status, "failed")
+        self.assertEqual(order.status, OrderStatus.RECEIPT_REJECTED)
+        self.assertIn(first.public_id, result.message)
+        self.assertEqual(order.extra["receipt_client_reason"],
+                         "этот чек уже использовался в другой заявке")
+
+        from exchange.client_card import client_card
+
+        card = client_card(order)
+        self.assertIn("Этот чек уже использовался", card)
+        self.assertNotIn(first.public_id, card)  # клиенту — без подробностей
+
+        # Не та сумма
+        third = await self._order(12, amount=50000)
+        other = _make_pdf(["Status: Success", "Summa 35 000,00 RUB", "+7 900 123-45-67",
+                           stamp.strftime("%d.%m.%Y %H:%M:%S")])
+        order, result = await self._submit(third, other)
+        self.assertEqual(order.status, OrderStatus.RECEIPT_REJECTED)
+        self.assertIn("сумма ❌", order.receipt_check_message)
+
+    async def test_heavy_pdf_goes_to_manual_review(self) -> None:
+        import time
+        from unittest import mock
+
+        from exchange.receipt import pdf_check
+
+        order = await self._order(20)
+        pdf = _make_pdf(["Status: Success"])
+        # Слишком большой файл — не разбираем, к саппорту вручную
+        with mock.patch.object(pdf_check, "MAX_RECEIPT_BYTES", 10):
+            order2, result = await self._submit(order, pdf)
+        self.assertEqual(result.status, "review")
+        self.assertIn("слишком большой", result.message)
+        self.assertEqual(order2.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
+
+        # Разбор завис — бот не ждёт дольше таймаута, чек к саппорту вручную
+        def slow(_data):
+            time.sleep(1)
+
+        checker = pdf_check.LocalReceiptChecker()
+        with mock.patch.object(pdf_check, "PDF_PARSE_TIMEOUT_SEC", 0.1), \
+                mock.patch.object(pdf_check, "read_pdf", slow):
+            started = time.monotonic()
+            result = await checker.check(
+                file_bytes=pdf, filename="r.pdf", mime_type="application/pdf",
+                expected_amount=35000, user_id="20", order_public_id="EX-X", order=order,
+            )
+        self.assertLess(time.monotonic() - started, 0.8)
+        self.assertEqual(result.status, "review")
+        self.assertIn("не удалось прочитать", result.message)
+
+    async def test_external_service_combined(self) -> None:
+        from exchange.receipt.base import ReceiptCheckResult
+        from exchange.receipt.pdf_check import LocalReceiptChecker
+
+        class External:
+            def __init__(self, **kw):
+                self.kw = kw
+
+            async def check(self, **_):
+                return ReceiptCheckResult(provider="http", **self.kw)
+
+        pdf = _make_pdf(["Status: Success", "Summa 35 000,00 RUB", "+7 900 123-45-67"])
+        order = await self._order(10)
+        for kw, expected in [
+            (dict(ok=True, message="valid"), "сервис ✅"),
+            (dict(ok=False, message="подделка"), "сервис ❌"),
+            (dict(ok=False, message="timeout", error=True), "сервис ⚠️"),
+        ]:
+            checker = LocalReceiptChecker(external=External(**kw))
+            result = await checker.check(
+                file_bytes=pdf, filename="r.pdf", mime_type="application/pdf",
+                expected_amount=35000, user_id="10", order_public_id=order.public_id, order=order,
+            )
+            self.assertIn(expected, result.message)
+            self.assertEqual(result.ok, expected != "сервис ❌")
+
+def _fraudex_payload(status="good", *, amount=35000.0, phone="79001234567", card=None,
+                     ts=None, tags=(), transfer=True, op="A61571202423310O0G10020011770901"):
+    """Ответ FraudEx как в документации (PDF Check API, 19.09.2026)."""
+    return {
+        "ok": True, "status": status, "check_id": "abc123",
+        "charged_usdt": 0.5, "balance_usdt": 12.4,
+        "result": {
+            "verdict": {
+                "passed": status in {"good", "warning"},
+                "summary": "…", "failed_count": len(tags),
+                "tags": [{"code": c, "label": l} for c, l in tags],
+            },
+            "document": {"bank_code": "tbank", "bank": "Т-Банк", "type": "Общая",
+                         "payment_method": "СБП", "platform": "original"},
+            "payment": {
+                "date": ts, "amount": amount, "commission": 0.0,
+                "recipient_phone": phone, "recipient_card": card,
+                "recipient_bank": "Сбербанк", "recipient_bank_code": "sber",
+                "recipient_person_name": "Иван И.", "sender_person_name": "Петр П.",
+                "operation_number": op, "transfer_status": transfer,
+            },
+        },
+    }
+
+
+class FraudexInterpretTests(unittest.TestCase):
+    """Ответы FraudEx → вердикт. ok=true — только «запрос обработан», итог по status."""
+
+    def test_statuses(self) -> None:
+        from exchange.receipt.fraudex import interpret
+
+        expect = {"good": ("passed", True), "warning": ("review", True), "bad": ("failed", False),
+                  "skam": ("failed", False), "unknown": ("review", True), "error": ("review", True)}
+        for status, (verdict, ok) in expect.items():
+            r = interpret(200, _fraudex_payload(status, tags=[("known_fake", "Совпадение с известной подделкой")]))
+            self.assertEqual((r.status, r.ok), (verdict, ok), status)
+        r = interpret(200, _fraudex_payload("skam", tags=[("known_fake", "Совпадение с известной подделкой")]))
+        self.assertIn("Совпадение с известной подделкой", r.message)
+        self.assertEqual(r.client_message, "чек не прошёл проверку подлинности")
+        self.assertEqual(r.raw["check_id"], "abc123")
+        self.assertEqual(r.raw["tags"], ["known_fake"])
+        facts = r.raw["facts"]
+        self.assertEqual((facts["amount"], facts["phone"], facts["bank"]), (35000.0, "9001234567", "Т-Банк"))
+
+    def test_api_errors_are_not_fakes(self) -> None:
+        from exchange.receipt.fraudex import interpret
+
+        r = interpret(402, {"ok": False, "reason": "insufficient_balance", "balance_usdt": 0.2})
+        self.assertTrue(r.error)
+        self.assertEqual(r.status, "review")  # не «подделка» — к саппорту вручную
+        self.assertIn("пополните", r.raw["alert"])
+        r = interpret(403, {"detail": "invalid api key"})
+        self.assertIn("RECEIPT_API_KEY", r.raw["alert"])
+        r = interpret(504, {"ok": False, "reason": "PDF check API timeout"})
+        self.assertTrue(r.error)
+        self.assertIsNone(r.raw["alert"])  # таймаут — разовый, без алерта
+
+
+class FraudexCombinedTests(unittest.IsolatedAsyncioTestCase):
+    """Своя проверка + FraudEx: данные платежа из FraudEx сверяются с заявкой."""
+
+    async def asyncSetUp(self) -> None:
+        from aiohttp import web
+
+        self.requests = []
+        self.reply = (200, _fraudex_payload())
+
+        async def handler(request):
+            form = await request.post()
+            file = form.get("file")
+            self.requests.append({
+                "key": request.headers.get("X-API-KEY"),
+                "filename": getattr(file, "filename", None),
+                "type": getattr(file, "content_type", None),
+                "size": len(file.file.read()) if file is not None else 0,
+            })
+            status, body = self.reply
+            return web.json_response(body, status=status)
+
+        app = web.Application()
+        app.router.add_post("/v1/pdf/check", handler)
+        self.runner = web.AppRunner(app)
+        await self.runner.setup()
+        site = web.TCPSite(self.runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        self.url = f"http://127.0.0.1:{port}/v1/pdf/check"
+
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.db = Database(db_path)
+        await self.db.connect()
+        settings = _settings(
+            database_path=db_path, receipt_provider="local",
+            receipt_api_url=self.url.replace("127.0.0.1", "127.0.0.1"),  # адрес-заглушка
+            receipt_api_key="test-key",
+        )
+        from exchange.receipt.fraudex import FraudexReceiptChecker
+        from exchange.receipt.pdf_check import LocalReceiptChecker
+
+        self.alerts = []
+
+        async def on_alert(text):
+            self.alerts.append(text)
+
+        self.checker = LocalReceiptChecker(
+            external=FraudexReceiptChecker(api_key="test-key", api_url=self.url, on_alert=on_alert)
+        )
+        self.orders = OrderService(db=self.db, settings=settings, receipt_checker=self.checker)
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=35000, usdt_address="",
+        )
+        self.order = await self.orders.assign_requisites(
+            order, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7 900 123-45-67")
+        )
+        self.ts = int(self.order.requisites_at.timestamp()) + 120  # оплатил через 2 минуты
+        # Текст PDF без нужных данных — их даёт FraudEx
+        self.pdf = _make_pdf(["Kvitanciya", "Spasibo"])
+
+    async def asyncTearDown(self) -> None:
+        await self.runner.cleanup()
+        await self.db.close()
+        self.tmp.cleanup()
+
+    async def _submit(self):
+        return await self.orders.submit_receipt(
+            self.order, file_id="f", file_unique_id="u", file_bytes=self.pdf,
+            filename="чек.pdf", mime_type="application/pdf",
+        )
+
+    async def test_good_receipt_with_fraudex_facts(self) -> None:
+        self.reply = (200, _fraudex_payload("good", ts=self.ts))
+        order, result = await self._submit()
+        self.assertEqual(result.status, "passed", result.message)
+        self.assertEqual(order.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
+        self.assertIn("FraudEx ✅ good", order.receipt_check_message)
+        self.assertIn("получатель ✅", order.receipt_check_message)
+        req = self.requests[-1]
+        self.assertEqual(req["key"], "test-key")
+        self.assertEqual(req["type"], "application/pdf")
+        self.assertEqual(req["size"], len(self.pdf))
+        self.assertIn('"check_id": "abc123"', order.receipt_check_raw)
+
+    async def test_genuine_pdf_but_wrong_order(self) -> None:
+        # FraudEx: настоящий чек — но другая сумма и другой получатель
+        self.reply = (200, _fraudex_payload("good", ts=self.ts, amount=3000.0, phone="79110000000"))
+        order, result = await self._submit()
+        self.assertEqual(order.status, OrderStatus.RECEIPT_REJECTED)
+        self.assertIn("сумма ❌", result.message)
+        self.assertIn("получатель ❌", result.message)
+
+    async def test_skam_rejected(self) -> None:
+        self.reply = (200, _fraudex_payload("skam", ts=self.ts,
+                                            tags=[("text_changed", "Подмена текста")]))
+        order, result = await self._submit()
+        self.assertEqual(order.status, OrderStatus.RECEIPT_REJECTED)
+        self.assertIn("Подмена текста", result.message)
+        self.assertEqual(order.extra["receipt_client_reason"], "чек не прошёл проверку подлинности")
+
+    async def test_old_receipt_and_processing(self) -> None:
+        self.reply = (200, _fraudex_payload("good", ts=self.ts - 3 * 86400))
+        order, result = await self._submit()
+        self.assertIn("время ❌", result.message)
+
+        order2 = await self.orders.create_order(
+            client_tg_id=11, client_username="d", amount_rub=35000, usdt_address="",
+        )
+        self.order = await self.orders.assign_requisites(
+            order2, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7 900 123-45-67")
+        )
+        self.pdf = _make_pdf(["Kvitanciya", "2"])
+        self.reply = (200, _fraudex_payload("good", ts=self.ts, transfer=False,
+                                            op="B11111111111111111111111111111111"))
+        order, result = await self._submit()
+        self.assertEqual(result.status, "review")
+        self.assertIn("в обработке", result.message)
+
+    async def test_balance_over_goes_to_manual_review_with_alert(self) -> None:
+        self.reply = (402, {"ok": False, "reason": "insufficient_balance"})
+        order, result = await self._submit()
+        self.assertEqual(order.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
+        self.assertEqual(result.status, "review")
+        self.assertIn("FraudEx ⚠️", result.message)
+        self.assertEqual(len(self.alerts), 1)
+        self.assertIn("пополните", self.alerts[0])
+        # Повтор той же ошибки — без второго алерта (раз в час)
+        await self.checker.external.check(
+            file_bytes=self.pdf, filename="r.pdf", mime_type=None, expected_amount=1,
+            user_id="1", order_public_id="x",
+        )
+        self.assertEqual(len(self.alerts), 1)
+
+    async def test_factory_picks_fraudex(self) -> None:
+        from exchange.receipt import build_receipt_checker
+        from exchange.receipt.fraudex import FRAUDEX_URL, FraudexReceiptChecker
+
+        checker = build_receipt_checker(_settings(receipt_provider="local", receipt_api_key="k"))
+        self.assertIsInstance(checker.external, FraudexReceiptChecker)
+        self.assertEqual(checker.external.api_url, FRAUDEX_URL)
+        checker = build_receipt_checker(_settings(receipt_provider="local"))
+        self.assertIsNone(checker.external)
+
+class TronAddressTests(unittest.IsolatedAsyncioTestCase):
+    """Адрес USDT TRC-20: контрольная сумма ловит опечатки, понятные подсказки."""
+
+    GOOD = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t"  # контракт USDT в Tron — заведомо верный
+
+    def test_validation(self) -> None:
+        from exchange.tron import check_trc20_address
+
+        self.assertEqual(check_trc20_address(self.GOOD), (self.GOOD, None))
+        # Пробелы / перенос строки / префикс tron: — убираем
+        self.assertEqual(check_trc20_address(f" tron:{self.GOOD[:10]} {self.GOOD[10:]}\n")[1], None)
+        cases = {
+            self.GOOD[:-1] + "u": "опечатка",            # один символ изменён
+            self.GOOD[:-3]: "скопирован не полностью",   # обрезан
+            "0x" + "a" * 40: "ERC-20",                   # другая сеть
+            "B" + self.GOOD[1:]: "начинается с буквы",
+            self.GOOD[:-1] + "0": "недопустимые символы",
+            self.GOOD[:-1] + "<": "недопустимые символы",
+        }
+        for address, expected in cases.items():
+            error = check_trc20_address(address)[1]
+            self.assertIsNotNone(error, address)
+            self.assertIn(expected, error, address)
+        self.assertNotIn("<b><", check_trc20_address(self.GOOD[:-1] + "<")[1])  # экранировано
+
+    async def test_order_and_wallet_reject_typos(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        db = Database(Path(tmp.name) / "t.db")
+        await db.connect()
+        try:
+            orders = OrderService(db=db, settings=_settings(), receipt_checker=MockReceiptChecker())
+            with self.assertRaises(OrderError) as err:
+                await orders.create_order(
+                    client_tg_id=1, client_username=None, amount_rub=10000,
+                    usdt_address=self.GOOD[:-1] + "u",
+                )
+            self.assertIn("опечатка", str(err.exception))
+            order = await orders.create_order(
+                client_tg_id=1, client_username=None, amount_rub=10000, usdt_address="",
+            )
+            with self.assertRaises(OrderError):
+                await orders.set_usdt_address(order, usdt_address=self.GOOD[:20])
+            order = await orders.set_usdt_address(order, usdt_address=f" {self.GOOD} ")
+            self.assertEqual(order.usdt_address, self.GOOD)
+        finally:
+            await db.close()
+            tmp.cleanup()
+
+class PremiumEmojiTests(unittest.IsolatedAsyncioTestCase):
+    """Премиум-эмодзи: подставляются сами; если Telegram их не даёт — обычные."""
+
+    def test_premiumize(self) -> None:
+        from exchange.premium_emoji import PREMIUM, premiumize, strip_premium_emoji
+
+        wave = f'<tg-emoji emoji-id="{PREMIUM["👋"]}">👋</tg-emoji>'
+        self.assertEqual(premiumize("👋 <b>Обмен</b>"), f"{wave} <b>Обмен</b>")
+        # ⚠ с вариационным селектором и без — один эмодзи
+        self.assertIn(PREMIUM["⚠️"], premiumize("⚠️ раз ⚠ два"))
+        self.assertEqual(premiumize("⚠️ раз ⚠ два").count("<tg-emoji"), 2)
+        # Не трогаем code, атрибуты тегов и уже размеченные
+        self.assertEqual(premiumize("<code>⏳</code>"), "<code>⏳</code>")
+        self.assertEqual(premiumize(wave), wave)
+        self.assertEqual(premiumize("✅ нет в списке"), "✅ нет в списке")
+        self.assertEqual(strip_premium_emoji(premiumize("⏳ 5 мин 🔥")), "⏳ 5 мин 🔥")
+
+    async def test_send_and_fallback(self) -> None:
+        from datetime import datetime, timezone
+
+        from aiogram import Bot
+        from aiogram.client.session.base import BaseSession
+        from aiogram.exceptions import TelegramBadRequest
+        from aiogram.types import Chat, Message
+
+        from exchange.premium_emoji import PREMIUM, setup_premium_emoji
+
+        sent = []
+        allow = {"premium": False}
+
+        class FakeSession(BaseSession):
+            async def make_request(self, bot, method, timeout=None):
+                if "<tg-emoji" in method.text and not allow["premium"]:
+                    raise TelegramBadRequest(method=method, message="Bad Request: can't use custom emoji")
+                if method.text == "boom":
+                    raise TelegramBadRequest(method=method, message="Bad Request: message is not modified")
+                sent.append(method.text)
+                return Message(message_id=1, date=datetime.now(timezone.utc),
+                               chat=Chat(id=method.chat_id, type="private"), text=method.text)
+
+            async def stream_content(self, *a, **kw):
+                yield b""
+
+            async def close(self):
+                pass
+
+        # Бот без премиум-эмодзи: сообщение всё равно уходит, с обычными
+        bot = Bot("123:abc", session=FakeSession())
+        setup_premium_emoji(bot)
+        await bot.send_message(1, "👋 <b>Обмен</b>", parse_mode="HTML")
+        self.assertEqual(sent, ["👋 <b>Обмен</b>"])
+        await bot.send_message(1, "⏳ ещё", parse_mode="HTML")
+        self.assertEqual(sent[-1], "⏳ ещё")
+        with self.assertRaises(TelegramBadRequest):  # чужие ошибки не глотаются
+            await bot.send_message(1, "boom")
+
+        # Бот с премиум-эмодзи: подставляются сами; без HTML — не трогаем
+        sent.clear()
+        allow["premium"] = True
+        bot2 = Bot("123:abc", session=FakeSession())
+        setup_premium_emoji(bot2)
+        await bot2.send_message(1, "🎉 <b>Обмен завершён</b>", parse_mode="HTML")
+        self.assertIn(f'emoji-id="{PREMIUM["🎉"]}"', sent[-1])
+        await bot2.send_message(1, "🎉 просто текст")
+        self.assertEqual(sent[-1], "🎉 просто текст")
 
 
 if __name__ == "__main__":

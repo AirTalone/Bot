@@ -45,7 +45,7 @@ STATUS_LABELS_RU: dict[OrderStatus, str] = {
     OrderStatus.AWAITING_PAYMENT: "Ожидает оплату",
     OrderStatus.CHECKING_RECEIPT: "Проверка чека",
     OrderStatus.RECEIPT_REJECTED: "Чек не прошёл проверку",
-    OrderStatus.AWAITING_SUPPORT_REVIEW: "На проверке у саппорта",
+    OrderStatus.AWAITING_SUPPORT_REVIEW: "Проверка оплаты",
     OrderStatus.AWAITING_PAYOUT: "Ожидает выплату USDT",
     OrderStatus.COMPLETED: "Завершена",
     OrderStatus.CANCELLED: "Отменена",

@@ -45,6 +45,10 @@ add_if_missing STAFF_TOPIC_MODE client
 # Чат инфы для алертов курса CC (пусто — админам в личку). ID — /chatid в том чате
 add_if_missing INFO_CHAT_ID ""
 upsert RATE_REFRESH_SEC 15
+# Автопроверка PDF-чеков: заглушку (mock) меняем на свою проверку; http/local не трогаем
+if ! grep -q "^RECEIPT_PROVIDER=" .env || grep -q "^RECEIPT_PROVIDER=mock" .env; then
+  upsert RECEIPT_PROVIDER local
+fi
 upsert MARKUP_RUB_DEFAULT 1
 upsert CC_EDGE_PERCENT 2
 upsert AMOUNT_TIER_30K 30000

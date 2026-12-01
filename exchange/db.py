@@ -62,6 +62,16 @@ CREATE TABLE IF NOT EXISTS staff_cards (
 );
 
 -- Доверенные клиенты: им не нужно присылать видео перевода
+-- Разовые исключения «принять без видео» (клиент не доверенный):
+-- в следующей заявке клиента предупреждаем, что видео обязательно
+CREATE TABLE IF NOT EXISTS video_waivers (
+    client_tg_id INTEGER NOT NULL,
+    order_id INTEGER NOT NULL,
+    by_tg_id INTEGER,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (client_tg_id, order_id)
+);
+
 CREATE TABLE IF NOT EXISTS trusted_clients (
     tg_id INTEGER PRIMARY KEY,
     username TEXT,
@@ -109,6 +119,16 @@ CREATE TABLE IF NOT EXISTS client_order_posts (
     receipt_posted TEXT,
     video_posted TEXT,
     owner_id INTEGER
+);
+
+-- Отпечатки чеков: тот же файл (sha256) или тот же номер операции
+-- в другой заявке = повтор чека (автопроверка RECEIPT_PROVIDER=local)
+CREATE TABLE IF NOT EXISTS receipt_prints (
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    order_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (kind, value, order_id)
 );
 
 -- Вся переписка с клиентом и события заявок (копия на случай удаления темы)
@@ -575,6 +595,30 @@ class Database:
         )
         await self.conn.commit()
 
+    async def find_receipt_print(
+        self, prints: list[tuple[str, str]], *, exclude_order_id: int
+    ) -> tuple[str, int] | None:
+        """Первый отпечаток чека, уже встречавшийся в другой заявке: (kind, order_id)."""
+        for kind, value in prints:
+            async with self.conn.execute(
+                "SELECT order_id FROM receipt_prints WHERE kind=? AND value=? AND order_id<>? "
+                "ORDER BY created_at LIMIT 1",
+                (kind, value, exclude_order_id),
+            ) as cur:
+                row = await cur.fetchone()
+            if row is not None:
+                return kind, int(row[0])
+        return None
+
+    async def save_receipt_prints(self, order_id: int, prints: list[tuple[str, str]]) -> None:
+        now = utcnow().isoformat()
+        await self.conn.executemany(
+            "INSERT OR IGNORE INTO receipt_prints (kind, value, order_id, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            [(kind, value, order_id, now) for kind, value in prints],
+        )
+        await self.conn.commit()
+
     async def add_chat_log(
         self,
         client_tg_id: int,
@@ -666,6 +710,24 @@ class Database:
             (tg_id, username, added_by, iso(utcnow())),
         )
         await self.conn.commit()
+
+    async def add_video_waiver(self, client_tg_id: int, order_id: int, *, by_tg_id: int) -> None:
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO video_waivers (client_tg_id, order_id, by_tg_id, created_at) "
+            "VALUES (?, ?, ?, ?)",
+            (client_tg_id, order_id, by_tg_id, iso(utcnow())),
+        )
+        await self.conn.commit()
+
+    async def last_video_waiver(self, client_tg_id: int) -> int | None:
+        """id заявки, по которой клиенту в последний раз разово простили видео."""
+        cursor = await self.conn.execute(
+            "SELECT order_id FROM video_waivers WHERE client_tg_id = ? "
+            "ORDER BY created_at DESC LIMIT 1",
+            (client_tg_id,),
+        )
+        row = await cursor.fetchone()
+        return int(row[0]) if row else None
 
     async def remove_trusted(self, tg_id: int) -> None:
         await self.conn.execute("DELETE FROM trusted_clients WHERE tg_id = ?", (tg_id,))

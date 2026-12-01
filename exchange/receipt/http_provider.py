@@ -68,6 +68,7 @@ class HttpReceiptChecker:
         expected_amount: float,
         user_id: str,
         order_public_id: str,
+        order=None,
     ) -> ReceiptCheckResult:
         form = aiohttp.FormData()
         form.add_field("api_key", self.api_key)
@@ -103,6 +104,7 @@ class HttpReceiptChecker:
                             ok=False,
                             provider=self.provider,
                             message=f"HTTP {resp.status}: {payload.get('message') or raw_text[:200]}",
+                            error=resp.status >= 500 or resp.status in {401, 403, 429},
                             raw=payload if isinstance(payload, dict) else {"raw": payload},
                         )
 
@@ -142,5 +144,6 @@ class HttpReceiptChecker:
                 ok=False,
                 provider=self.provider,
                 message=f"Ошибка запроса к сервису проверки: {exc}",
+                error=True,
                 raw={"error": str(exc)},
             )

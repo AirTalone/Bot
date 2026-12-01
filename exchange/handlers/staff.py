@@ -9,6 +9,7 @@ from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
+from aiogram.fsm.storage.base import BaseStorage, StorageKey
 from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 
 from exchange.config import Settings
@@ -89,7 +90,12 @@ async def staff_release(
 
 @router.callback_query(F.data.startswith("staff:trust:") | F.data.startswith("staff:untrust:"))
 async def staff_trust(
-    callback: CallbackQuery, settings: Settings, db: Database, orders: OrderService
+    callback: CallbackQuery,
+    settings: Settings,
+    db: Database,
+    orders: OrderService,
+    bot: Bot,
+    fsm_storage: BaseStorage,
 ) -> None:
     """Доверенный клиент: видео перевода не нужно, достаточно PDF-чека."""
     if not settings.is_support(callback.from_user.id):
@@ -108,6 +114,12 @@ async def staff_trust(
     except OrderError as exc:
         await callback.answer(str(exc), show_alert=True)
         return
+    # PDF-чек клиента уже сохранён (ждали только видео) → сразу на проверку
+    submitted = None
+    if trusted:
+        submitted = await _submit_saved_receipt(bot, db, orders, settings, order, fsm_storage)
+        if submitted is not None and submitted.id == order.id:
+            order = submitted
     # В группе карточка обновится сама; в личке — меняем кнопки на месте
     if not is_group_callback(callback):
         try:
@@ -116,11 +128,100 @@ async def staff_trust(
             )
         except Exception:
             pass
+    if submitted is not None:
+        await callback.answer(
+            f"⭐ Клиент доверенный. Сохранённый чек {submitted.public_id} отправлен на проверку",
+            show_alert=True,
+        )
+        return
     await callback.answer(
         "⭐ Клиент доверенный — видео перевода не нужно"
         if trusted
         else "Клиент убран из доверенных — снова нужно видео"
     )
+
+
+WAIVED_INTRO = (
+    "🎁 <b>Пошли вам навстречу:</b> в этот раз проверим оплату без видео перевода."
+)
+WAIVED_WARNING = (
+    "В следующий раз, пожалуйста, запишите видео — так мы подтвердим оплату "
+    "быстрее и без лишних вопросов."
+)
+
+
+@router.callback_query(F.data.startswith("staff:novideo_once:"))
+async def staff_waive_video_once(
+    callback: CallbackQuery,
+    settings: Settings,
+    db: Database,
+    orders: OrderService,
+    bot: Bot,
+    fsm_storage: BaseStorage,
+) -> None:
+    """Клиент не записал видео (не увидел просьбу) — принимаем эту заявку разово."""
+    if not settings.is_support(callback.from_user.id):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    order = await db.get_order_by_id(int(callback.data.split(":")[-1]))  # type: ignore[union-attr]
+    if order is None:
+        await callback.answer("Заявка не найдена", show_alert=True)
+        return
+    try:
+        order = await orders.waive_video_once(order, by_tg_id=callback.from_user.id)
+    except OrderError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    submitted = await _submit_saved_receipt(
+        bot, db, orders, settings, order, fsm_storage,
+        intro=WAIVED_INTRO, warning=WAIVED_WARNING, only_this=True,
+    )
+    if submitted is not None:
+        await callback.answer(
+            f"✅ Приняли без видео. Чек {submitted.public_id} отправлен на проверку.\n"
+            "В следующей заявке клиента предупредим, что видео обязательно.",
+            show_alert=True,
+        )
+        return
+    # Чека ещё нет — клиент пришлёт только PDF
+    try:
+        await bot.send_message(
+            order.client_tg_id,
+            f"🎁 <b>Пошли вам навстречу:</b> по заявке <b>{order.public_id}</b> "
+            "в этот раз видео перевода не нужно — после оплаты нажмите «Я оплатил» "
+            "и пришлите только PDF-чек.\n"
+            "В следующий раз, пожалуйста, запишите видео — так мы подтвердим оплату быстрее.",
+            parse_mode="HTML",
+        )
+    except Exception:
+        logger.exception("notify client about video waiver failed")
+    await callback.answer("✅ Видео по этой заявке не нужно — клиент пришлёт только чек")
+
+
+async def _submit_saved_receipt(
+    bot, db, orders, settings, order, fsm_storage, *, intro=None, warning="", only_this=False
+):
+    """Заявка клиента (эта или активная), где PDF уже есть и ждали только видео."""
+    from exchange.handlers.client import submit_saved_receipt
+
+    target = await db.get_order_by_id(order.id)
+    if not only_this and (target is None or "pending_pdf" not in (target.extra or {})):
+        target = await db.active_client_order(order.client_tg_id)
+    if target is None:
+        return None
+    client = target.client_tg_id
+    client_state = FSMContext(
+        storage=fsm_storage, key=StorageKey(bot_id=bot.id, chat_id=client, user_id=client)
+    )
+    try:
+        kwargs = {"intro": intro, "warning": warning} if intro else {}
+        return await submit_saved_receipt(
+            bot=bot, orders=orders, settings=settings, order=target,
+            client_state=client_state, **kwargs,
+        )
+    except Exception:
+        logger.exception("submit saved receipt failed for %s", target.public_id)
+        return None
 
 
 @router.callback_query(F.data.startswith("support:video:"))

@@ -35,14 +35,32 @@ def upload_back_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[[UPLOAD_BACK_BUTTON]])
 
 
-def no_video_kb() -> InlineKeyboardMarkup:
-    """Шаг «видео перевода»: если видео нет; выход в «Мои заявки»."""
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            [InlineKeyboardButton(text="🚫 Нет видео", callback_data="client:novideo")],
-            [UPLOAD_BACK_BUTTON],
-        ]
+def no_video_support_kb(order_id: int, contact: str = "") -> InlineKeyboardMarkup:
+    """После «Нет видео»: (ссылка на оператора), открыть заявку, к списку заявок."""
+    rows = []
+    if contact:
+        rows.append(
+            [InlineKeyboardButton(text="💬 Написать в поддержку", url=f"https://t.me/{contact}")]
+        )
+    rows.append(
+        [InlineKeyboardButton(text="📋 Открыть заявку", callback_data=f"client:open:{order_id}:0")]
     )
+    rows.append([UPLOAD_BACK_BUTTON])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def no_video_kb(*, replace_pdf: bool = False) -> InlineKeyboardMarkup:
+    """
+    Шаг «видео перевода»: если видео нет; выход в «Мои заявки».
+    replace_pdf — чек сохранён с прошлого раза: можно прислать другой.
+    """
+    rows = [[InlineKeyboardButton(text="🚫 Нет видео", callback_data="client:novideo")]]
+    if replace_pdf:
+        rows.append(
+            [InlineKeyboardButton(text="🔄 Прислать другой чек", callback_data="client:repdf")]
+        )
+    rows.append([UPLOAD_BACK_BUTTON])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def client_main_kb() -> ReplyKeyboardMarkup:
@@ -76,7 +94,7 @@ def client_skip_address_kb() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Указать позже",
+                    text="⏭ Указать позже",
                     callback_data="client:skip_address",
                 )
             ]
@@ -139,7 +157,7 @@ def client_order_kb(order: Order, *, back_page: int | None = None) -> InlineKeyb
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="Я оплатил",
+                    text="✅ Я оплатил",
                     callback_data=f"client:upload:{order.id}",
                 )
             ]
@@ -156,7 +174,7 @@ def client_order_kb(order: Order, *, back_page: int | None = None) -> InlineKeyb
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="Указать кошелёк USDT",
+                    text="👛 Указать кошелёк USDT",
                     callback_data=f"wallet:set:{order.id}",
                 )
             ]
@@ -178,7 +196,7 @@ def client_order_kb(order: Order, *, back_page: int | None = None) -> InlineKeyb
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="Загрузить другой чек",
+                    text="📄 Загрузить другой чек",
                     callback_data=f"client:upload:{order.id}",
                 )
             ]
@@ -201,7 +219,7 @@ def client_order_kb(order: Order, *, back_page: int | None = None) -> InlineKeyb
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="Обновить статус",
+                    text="🔄 Обновить",
                     callback_data=f"client:status:{order.id}",
                 )
             ]
@@ -229,7 +247,7 @@ def support_home_kb() -> InlineKeyboardMarkup:
             ],
             [
                 InlineKeyboardButton(
-                    text="На проверке / reject",
+                    text="На проверке",
                     callback_data="support:queue:need_review",
                 )
             ],
@@ -303,6 +321,15 @@ def staff_order_kb(
         return InlineKeyboardMarkup(inline_keyboard=rows)
 
     taken = owner_id is not None
+
+    # Клиент нажал «Нет видео» — можно принять разово, не делая доверенным
+    extra = order.extra or {}
+    if (
+        order.status == OrderStatus.AWAITING_PAYMENT
+        and extra.get("no_video")
+        and extra.get("video_required") is not False
+    ):
+        rows.append([_btn("✅ Принять без видео (разово)", f"staff:novideo_once:{oid}")])
 
     # 1. Главное действие этапа
     if order.status == OrderStatus.AWAITING_REQUISITES:
@@ -391,25 +418,27 @@ def admin_home_kb() -> InlineKeyboardMarkup:
 
 def admin_order_kb(order: Order) -> InlineKeyboardMarkup:
     rows: list[list[InlineKeyboardButton]] = []
+    # Главное действие — сверху
+    if order.status == OrderStatus.AWAITING_PAYOUT:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="💸 Я выплатил USDT",
+                    callback_data=f"admin:payout:{order.id}",
+                )
+            ]
+        )
+    # Кошелёк: указать — если его нет; сменить — если клиент ошибся адресом
     if order.status not in {OrderStatus.COMPLETED, OrderStatus.CANCELLED}:
         rows.append(
             [
                 InlineKeyboardButton(
                     text=(
-                        "Указать кошелёк USDT"
+                        "👛 Указать кошелёк USDT"
                         if not order.has_usdt_address
-                        else "Сменить кошелёк USDT"
+                        else "👛 Сменить кошелёк"
                     ),
                     callback_data=f"wallet:set:{order.id}",
-                )
-            ]
-        )
-    if order.status == OrderStatus.AWAITING_PAYOUT:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="Я выплатил USDT",
-                    callback_data=f"admin:payout:{order.id}",
                 )
             ]
         )

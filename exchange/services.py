@@ -19,6 +19,8 @@ from exchange.rates.pricing import (
     round_usdt_amount,
 )
 from exchange.receipt.base import ReceiptCheckResult, ReceiptChecker
+from exchange.client_card import fmt_rub
+from exchange.tron import check_trc20_address, extract_txid
 from exchange.statuses import (
     STALE_ALERT_ONLY,
     STALE_AUTO_CANCEL,
@@ -101,23 +103,22 @@ class OrderService:
         usdt_address: str,
     ) -> Order:
         if amount_rub < self.settings.min_amount_rub:
-            raise OrderError(
-                f"Минимальная сумма: {self.settings.min_amount_rub:.0f} ₽"
-            )
+            raise OrderError(f"Минимальная сумма — {fmt_rub(self.settings.min_amount_rub)} ₽")
         if amount_rub > self.settings.max_amount_rub:
-            raise OrderError(
-                f"Максимальная сумма: {self.settings.max_amount_rub:.0f} ₽"
-            )
-        address = (usdt_address or "").strip()
+            raise OrderError(f"Максимальная сумма — {fmt_rub(self.settings.max_amount_rub)} ₽")
         # Адрес необязателен на старте: клиент/саппорт могут указать позже.
-        if address and len(address) < 20:
-            raise OrderError("Похоже на некорректный USDT-адрес")
+        address = ""
+        if (usdt_address or "").strip():
+            address, error = check_trc20_address(usdt_address)
+            if error:
+                raise OrderError(error)
 
         active = await self.db.active_client_order(client_tg_id)
         if active is not None:
             raise OrderError(
-                f"У вас уже есть активная заявка {active.public_id} "
-                f"({active.status_label}). Дождитесь завершения или отмените её."
+                f"У вас уже есть заявка {active.public_id} в работе "
+                f"({active.status_label.lower()}). Чтобы создать новую, дождитесь "
+                "её завершения или отмените её в «Мои заявки»."
             )
 
         quote = self._quote_for_amount(amount_rub)
@@ -130,12 +131,22 @@ class OrderService:
             amount_usdt=amount_usdt,
             rate=rate,
             usdt_address=address,
-            extra={
-                **quote.to_extra(),
-                # Доверенным клиентам видео перевода не нужно
-                "video_required": not await self.db.is_trusted(client_tg_id),
-            },
+            extra=await self._video_extra(client_tg_id, quote.to_extra()),
         )
+
+    async def _video_extra(self, client_tg_id: int, extra: dict) -> dict:
+        """
+        Доверенным клиентам видео не нужно. Если клиенту уже разово прощали видео —
+        помечаем заявку: клиент увидит предупреждение, что сейчас видео обязательно.
+        """
+        trusted = await self.db.is_trusted(client_tg_id)
+        extra = {**extra, "video_required": not trusted}
+        if not trusted:
+            waived_id = await self.db.last_video_waiver(client_tg_id)
+            waived = await self.db.get_order_by_id(waived_id) if waived_id else None
+            if waived is not None:
+                extra["video_warned_after"] = waived.public_id
+        return extra
 
     @_notifies
     async def set_client_rate(
@@ -191,16 +202,17 @@ class OrderService:
     async def set_usdt_address(self, order: Order, *, usdt_address: str) -> Order:
         if order.status in {OrderStatus.COMPLETED, OrderStatus.CANCELLED}:
             raise OrderError("Нельзя менять адрес у закрытой заявки")
-        address = (usdt_address or "").strip()
-        if len(address) < 20:
-            raise OrderError("Похоже на некорректный USDT-адрес")
+        # Контрольная сумма Tron ловит опечатки и обрезанные адреса
+        address, error = check_trc20_address(usdt_address)
+        if error:
+            raise OrderError(error)
         return await self.db.update_fields(order.id, usdt_address=address)
 
     async def _transition(self, order: Order, new_status: OrderStatus) -> None:
         if not can_transition(order.status, new_status):
             raise OrderError(
-                f"Нельзя перевести {order.public_id} из {order.status.value} "
-                f"в {new_status.value}"
+                f"Сейчас это действие недоступно: заявка {order.public_id} — "
+                f"«{order.status_label}»"
             )
 
     @_notifies
@@ -277,11 +289,13 @@ class OrderService:
             OrderStatus.RECEIPT_REJECTED,
         }:
             raise OrderError(
-                "Чек можно загрузить только когда заявка ждёт оплату "
-                "или после отклонения предыдущего чека"
+                "Сейчас чек по этой заявке загрузить нельзя"
             )
 
         await self._transition(order, OrderStatus.CHECKING_RECEIPT)
+        extra = dict(order.extra or {})
+        extra.pop("pending_pdf", None)  # сохранённый чек ушёл на проверку
+        extra.pop("no_video", None)
         order = await self.db.update_fields(
             order.id,
             status=OrderStatus.CHECKING_RECEIPT,
@@ -290,7 +304,7 @@ class OrderService:
             receipt_check_status="pending",
             receipt_check_message="Отправлено на автопроверку",
             extra={
-                **(order.extra or {}),
+                **extra,
                 # Видео перевода (у доверенных клиентов — нет)
                 "payment_video_file_id": video_file_id,
                 "payment_video_kind": video_kind,
@@ -304,28 +318,61 @@ class OrderService:
             expected_amount=order.amount_rub,
             user_id=str(order.client_tg_id),
             order_public_id=order.public_id,
+            order=order,
         )
+        if getattr(self.receipt_checker, "checks_duplicates", False):
+            result = await self._check_duplicate(order, file_bytes, result)
 
         raw_json = json.dumps(result.raw, ensure_ascii=False)[:8000]
+        # Причина для клиента (без технических подробностей) — в карточке клиента
+        extra = dict(order.extra or {})
+        extra.pop("receipt_client_reason", None)
+        if result.client_message:
+            extra["receipt_client_reason"] = result.client_message
 
-        if result.ok:
-            order = await self.db.update_fields(
-                order.id,
-                status=OrderStatus.AWAITING_SUPPORT_REVIEW,
-                receipt_check_status=result.status,
-                receipt_check_message=result.message,
-                receipt_check_raw=raw_json,
-            )
-        else:
-            # Провал автопроверки → receipt_rejected; саппорт всё равно видит в очереди.
-            order = await self.db.update_fields(
-                order.id,
-                status=OrderStatus.RECEIPT_REJECTED,
-                receipt_check_status=result.status,
-                receipt_check_message=result.message,
-                receipt_check_raw=raw_json,
-            )
+        # ok (passed / review) → к саппорту; провал → receipt_rejected
+        # (саппорт всё равно видит заявку и может подтвердить вручную)
+        order = await self.db.update_fields(
+            order.id,
+            status=(
+                OrderStatus.AWAITING_SUPPORT_REVIEW if result.ok else OrderStatus.RECEIPT_REJECTED
+            ),
+            receipt_check_status=result.status,
+            receipt_check_message=result.message,
+            receipt_check_raw=raw_json,
+            extra=extra,
+        )
         return order, result
+
+    async def _check_duplicate(
+        self, order: Order, file_bytes: bytes, result: ReceiptCheckResult
+    ) -> ReceiptCheckResult:
+        """Тот же файл или тот же номер операции уже был в другой заявке → провал."""
+        from dataclasses import replace
+
+        from exchange.receipt.base import FAILED
+        from exchange.receipt.pdf_check import receipt_fingerprint
+
+        prints = [("sha256", receipt_fingerprint(file_bytes))]
+        prints += [("op", op) for op in result.raw.get("operation_ids") or []]
+        found = await self.db.find_receipt_print(prints, exclude_order_id=order.id)
+        await self.db.save_receipt_prints(order.id, prints)
+        if found is None:
+            return result
+        kind, other_id = found
+        other = await self.db.get_order_by_id(other_id)
+        other_name = other.public_id if other else f"#{other_id}"
+        what = "тот же файл" if kind == "sha256" else "тот же номер операции"
+        note = f"повтор ❌ {what}, что в заявке {other_name}"
+        raw = {**result.raw, "duplicate_of": other_name, "verdict": FAILED}
+        return replace(
+            result,
+            ok=False,
+            verdict=FAILED,
+            message=f"{note} · {result.message}" if result.message else note,
+            client_message="этот чек уже использовался в другой заявке",
+            raw=raw,
+        )
 
     @_notifies
     async def support_approve(
@@ -341,7 +388,7 @@ class OrderService:
             order = await self.db.update_fields(
                 order.id,
                 status=OrderStatus.AWAITING_SUPPORT_REVIEW,
-                support_note=note or "Ручной разбор после reject автопроверки",
+                support_note=note or "Одобрено вручную, хотя автопроверка не прошла",
             )
 
         await self._transition(order, OrderStatus.AWAITING_PAYOUT)
@@ -429,6 +476,26 @@ class OrderService:
         return updated
 
     @_notifies
+    async def waive_video_once(self, order: Order, *, by_tg_id: int) -> Order:
+        """
+        Принять эту заявку без видео перевода — разово (клиент не становится доверенным).
+        Запоминаем: в следующей заявке клиента предупредим, что видео обязательно.
+        """
+        if order.status not in {
+            OrderStatus.AWAITING_PAYMENT,
+            OrderStatus.RECEIPT_REJECTED,
+            OrderStatus.AWAITING_SUPPORT_REVIEW,
+        }:
+            raise OrderError("Сейчас по заявке нельзя отменить видео")
+        if (order.extra or {}).get("video_required") is False:
+            raise OrderError("По этой заявке видео и так не нужно")
+        extra = dict(order.extra or {})
+        extra.update({"video_required": False, "video_waived_once": True,
+                      "video_waived_by": by_tg_id})
+        await self.db.add_video_waiver(order.client_tg_id, order.id, by_tg_id=by_tg_id)
+        return await self.db.update_fields(order.id, extra=extra)
+
+    @_notifies
     async def extend_payment(self, order: Order, *, support_tg_id: int) -> Order:
         """
         Продлить срок оплаты (клиент говорит с банком):
@@ -458,12 +525,17 @@ class OrderService:
     ) -> Order:
         if not order.has_usdt_address:
             raise OrderError(
-                "Сначала укажите USDT-адрес клиента (кнопка «Указать кошелёк»)"
+                "Сначала укажите кошелёк клиента — кнопка «👛 Кошелёк USDT»"
             )
         await self._transition(order, OrderStatus.COMPLETED)
-        txid = txid.strip()
-        if len(txid) < 8:
-            raise OrderError("Укажите корректный TxID / хеш выплаты")
+        # Хеш (64 символа) — сам или из ссылки Tronscan; храним чистый хеш
+        clean = extract_txid(txid)
+        if clean is None:
+            raise OrderError(
+                "Не нашёл хеш транзакции. Пришлите хеш (64 символа) "
+                "или ссылку на перевод в Tronscan."
+            )
+        txid = clean
         return await self.db.update_fields(
             order.id,
             status=OrderStatus.COMPLETED,

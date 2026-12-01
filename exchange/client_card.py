@@ -16,6 +16,7 @@ from datetime import datetime
 from html import escape
 from zoneinfo import ZoneInfo
 
+from exchange.tron import txid_link
 from exchange.models import Order, utcnow
 from exchange.rates.pricing import round_usdt_amount
 from exchange.statuses import OrderStatus
@@ -82,7 +83,12 @@ def _clean_reason(reason: str | None) -> str:
     """Убираем служебное «(by 123456)» из причины отмены."""
     if not reason:
         return ""
-    return re.sub(r"\s*\(by \d+\)\s*$", "", reason).strip()
+    reason = re.sub(r"\s*\(by \d+\)\s*$", "", reason).strip()
+    return "" if reason == CLIENT_CANCEL_REASON else reason
+
+
+# Причина, с которой клиент сам отменяет заявку (клиенту её не показываем)
+CLIENT_CANCEL_REASON = "Отменена клиентом"
 
 
 def _wallet_line(order: Order) -> str:
@@ -125,12 +131,9 @@ def requisites_label(detail: str | None) -> str:
     return "Номер"
 
 
-TIMER_BAR_CELLS = 10
-
-
 def deadline_timer(order: Order, now: datetime | None = None) -> str:
     """
-    «⏳ ▓▓▓▓▓▓▓▓░░ 24 мин (до 08:40 МСК)» — полоска убывает к сроку оплаты.
+    «⏳ Осталось 24 мин (до 08:40 МСК)»; меньше 5 минут — 🔥.
     Пересчитывается при каждом показе, а открытую карточку оплаты
     бот сам обновляет (exchange/payment_timer.py).
     """
@@ -140,15 +143,9 @@ def deadline_timer(order: Order, now: datetime | None = None) -> str:
     left = (order.payment_deadline_at - (now or utcnow())).total_seconds()
     if left <= 0:
         return f"⌛ <b>Время на оплату вышло</b> (до {deadline} МСК)"
-    # Полная полоска = время от выдачи реквизитов до срока
-    total = left
-    if order.requisites_at:
-        total = max(left, (order.payment_deadline_at - order.requisites_at).total_seconds())
-    filled = max(1, math.ceil(left / total * TIMER_BAR_CELLS))
-    bar = "▓" * filled + "░" * (TIMER_BAR_CELLS - filled)
     minutes = math.ceil(left / 60)
     icon = "🔥" if minutes <= 5 else "⏳"
-    return f"{icon} {bar} <b>{minutes} мин</b> (до {deadline} МСК)"
+    return f"{icon} Осталось <b>{minutes} мин</b> (до {deadline} МСК)"
 
 
 def _requisites_block(order: Order) -> str:
@@ -173,48 +170,77 @@ def _next_step_hint(order: Order) -> str:
     """Что клиенту делать дальше — короткая подсказка под карточкой."""
     status = order.status
     if status == OrderStatus.AWAITING_REQUISITES:
-        return "Пришлём реквизиты для оплаты сюда — обычно это несколько минут."
+        return "Подбираем реквизиты для оплаты — обычно это занимает несколько минут. Пришлём их сюда."
     if status == OrderStatus.AWAITING_PAYMENT:
         if (order.extra or {}).get("video_required", True) is False:
             # Доверенный клиент — без видео
             return (
-                "Переведите точную сумму по реквизитам, затем нажмите "
+                "Переведите точную сумму одним переводом, затем нажмите "
                 "«Я оплатил» и пришлите чек в формате PDF."
             )
-        return (
-            "🎥 Пожалуйста, перед переводом включите запись экрана и снимите "
-            "весь перевод: от входа в приложение банка до экрана успешной "
-            "оплаты. Это помогает нам быстрее подтвердить оплату.\n\n"
-            "Переведите точную сумму по реквизитам, затем нажмите «Я оплатил» "
-            "и пришлите чек в формате PDF и это видео."
+        warned = (
+            "⚠️ <b>В прошлый раз мы приняли оплату без видео — в виде исключения.</b> "
+            "В этот раз видео перевода обязательно.\n\n"
+            if (order.extra or {}).get("video_warned_after")
+            else ""
+        )
+        return warned + (
+            "🎥 Перед переводом включите запись экрана и снимите весь перевод — "
+            "от входа в приложение банка до экрана успешной оплаты.\n\n"
+            "Переведите точную сумму одним переводом, затем нажмите «Я оплатил» "
+            "и пришлите чек в формате PDF и видео."
         )
     if status == OrderStatus.CHECKING_RECEIPT:
-        return "Чек получен, проверяем его. Это недолго."
+        return "Чек получили и проверяем — обычно это пара минут."
     if status == OrderStatus.RECEIPT_REJECTED:
-        reason = escape(order.receipt_check_message or "")
-        text = f"Причина: {reason}\n" if reason else ""
-        return text + "Пришлите другой чек кнопкой ниже или дождитесь ответа поддержки."
+        # Причина для клиента; подробности автопроверки видят только сотрудники
+        reason = escape(
+            (order.extra or {}).get("receipt_client_reason")
+            or ("" if '"provider": "local"' in (order.receipt_check_raw or "")
+                else order.receipt_check_message or "")
+        )
+        reasons = [r.strip() for r in reason.split(";") if r.strip()]
+        text = ""
+        if reasons:
+            text = "Что не так:\n" + "\n".join(
+                f"• {r[0].upper()}{r[1:]}" for r in reasons
+            ) + "\n\n"
+        return text + (
+            "Если вы оплатили по реквизитам этой заявки — пришлите оригинальный "
+            "PDF-чек из приложения банка кнопкой «Загрузить другой чек».\n"
+            "Если считаете, что это ошибка, напишите в чат — оператор проверит "
+            "оплату вручную."
+        )
     if status == OrderStatus.AWAITING_SUPPORT_REVIEW:
-        return "Оператор подтверждает поступление оплаты. Осталось совсем немного."
+        return "Оператор сверяет поступление оплаты. Осталось совсем немного."
     if status == OrderStatus.AWAITING_PAYOUT:
         if not order.has_usdt_address:
             return (
-                "Укажите кошелёк USDT кнопкой ниже — "
-                "без него мы не сможем отправить перевод."
+                "Остался один шаг: укажите кошелёк USDT (TRC-20) кнопкой ниже — "
+                "и мы отправим перевод."
             )
-        return "Отправляем USDT на ваш кошелёк. Пришлём хеш перевода, как только он уйдёт."
+        return "Отправляем USDT на ваш кошелёк. Как только перевод уйдёт, пришлём ссылку на него."
     if status == OrderStatus.COMPLETED:
-        txid = escape(order.payout_txid or "")
-        text = f"Хеш перевода: <code>{txid}</code>\n" if txid else ""
-        return text + "Спасибо за обмен!"
+        link = txid_link(order.payout_txid, "Посмотреть перевод в Tronscan")
+        text = f"🔗 {link}\n\n" if link else ""
+        return text + (
+            "🙏 <b>Спасибо, что выбрали нас!</b>\n"
+            "Будем рады видеть вас снова — следующий обмен можно начать кнопкой ниже."
+        )
     if status == OrderStatus.CANCELLED:
         reason = escape(_clean_reason(order.cancel_reason))
         text = f"Причина: {reason}\n" if reason else ""
         return text + "Если обмен ещё нужен — создайте новую заявку."
     if status == OrderStatus.EXPIRED:
-        return "Создайте новую заявку, если обмен ещё актуален."
+        return (
+            "Реквизиты этой заявки больше не действуют — не переводите по ним деньги.\n"
+            "Если вы уже оплатили — напишите в чат. Если обмен ещё нужен — создайте новую заявку."
+        )
     if status == OrderStatus.DISPUTED:
-        return "Поддержка разбирается в ситуации и напишет вам здесь."
+        return (
+            "Оператор разбирается в ситуации и напишет вам здесь. "
+            "Если хотите что-то добавить — просто напишите в этот чат."
+        )
     return ""
 
 
@@ -282,27 +308,32 @@ def _card_payment(order: Order) -> str:
     )
     if (order.extra or {}).get("video_required", True) is False:
         # Доверенный клиент — без видео
-        steps = [pay, "«Я оплатил» → чек PDF"]
+        steps = [pay, "Нажмите «Я оплатил» и пришлите чек PDF"]
     else:
         steps = [
             "Включите запись экрана 🎥 — от входа в банк до успешной оплаты",
             pay,
-            "«Я оплатил» → чек PDF + видео",
+            "Нажмите «Я оплатил» и пришлите чек PDF и видео",
         ]
     how = "<b>КАК ОПЛАТИТЬ</b>\n" + "\n".join(
         f"{i}. {step}" for i, step in enumerate(steps, 1)
     )
+    if (order.extra or {}).get("video_warned_after") and len(steps) == 3:
+        # Клиенту уже разово прощали отсутствие видео — предупреждаем заранее
+        how = (
+            "⚠️ <b>В прошлый раз мы приняли оплату без видео — в виде исключения.</b> "
+            "В этот раз без видео перевода подтвердить оплату не сможем.\n\n" + how
+        )
 
     bank = client_bank_name(order.requisites_bank)
     target = f"только в <b>{escape(bank)}</b>" if bank else "только по реквизитам выше"
     rules = (
         "<b>ВАЖНО</b>\n"
-        f"⛔ Переводите {target}. Перевод в другой банк — "
-        "деньги будут утеряны, вернуть их мы не сможем.\n\n"
-        "⛔ Оплата частями (несколькими переводами) — <b>грубое нарушение "
-        "правил обмена</b>. Такая оплата не засчитывается. Если это уже "
-        "произошло — сразу напишите в «💬 Поддержка» и укажите номер заявки "
-        f"{order.public_id}."
+        f"⛔ Переводите {target}. Перевод в другой банк потеряется — "
+        "вернуть его мы не сможем.\n\n"
+        "⛔ Только <b>одним переводом</b> на точную сумму — оплату частями "
+        "мы не засчитываем. Если уже перевели частями — больше ничего не "
+        f"переводите и сразу напишите нам, указав номер заявки {order.public_id}."
     )
     # Строку обмена и «Кошелёк: не указан» здесь не показываем —
     # на шаге оплаты это лишнее (кошелёк — кнопкой под карточкой)

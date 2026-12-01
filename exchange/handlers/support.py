@@ -252,7 +252,7 @@ async def support_reject_margin(
         new_state=SupportNote.waiting,
         data={"note_order_id": order.id, "note_action": "cancel"},
         text=_order_head(order, "❌")
-        + "\nПричина отклонения для клиента (например «слабая маржа»):",
+        + "\nПричина для клиента — её увидит клиент (например: «курс изменился, создайте заявку заново»):",
     )
 
 

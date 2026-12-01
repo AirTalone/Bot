@@ -46,6 +46,8 @@ class Settings:
     payment_ttl_extended_minutes: int
     # Заявка живёт N часов от создания: не оплаченная — отмена, остальные — алерт. 0 — выкл.
     order_max_age_hours: float
+    # Напоминание клиенту об оплате каждые N минут после реквизитов. 0 — выкл.
+    payment_reminder_minutes: int
     receipt_provider: str  # mock | http
     receipt_api_url: str
     receipt_api_key: str
@@ -126,6 +128,7 @@ def load_settings() -> Settings:
         payment_ttl_minutes=int(os.getenv("PAYMENT_TTL_MINUTES", "30")),
         payment_ttl_extended_minutes=int(os.getenv("PAYMENT_TTL_EXTENDED_MINUTES", "60")),
         order_max_age_hours=float(os.getenv("ORDER_MAX_AGE_HOURS", "8")),
+        payment_reminder_minutes=int(os.getenv("PAYMENT_REMINDER_MINUTES", "10")),
         receipt_provider=os.getenv("RECEIPT_PROVIDER", "mock").strip().lower(),
         receipt_api_url=os.getenv("RECEIPT_API_URL", "").strip(),
         receipt_api_key=os.getenv("RECEIPT_API_KEY", "").strip(),
