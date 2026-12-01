@@ -17,6 +17,7 @@ from typing import Awaitable, Callable
 
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.fsm.strategy import FSMStrategy
 from aiogram.types import BotCommand, MenuButtonCommands
 from dotenv import load_dotenv
 
@@ -180,7 +181,8 @@ async def main() -> None:
         panel=panel,
     )
 
-    dp = Dispatcher(storage=MemoryStorage())
+    # Ввод сотрудника в теме группы — своё состояние для каждой темы
+    dp = Dispatcher(storage=MemoryStorage(), fsm_strategy=FSMStrategy.USER_IN_TOPIC)
     dp.update.middleware(ContextMiddleware(ctx))
     # Каждое действие пользователя заменяет прошлое сообщение бота
     setup_screen(bot, dp)

@@ -15,7 +15,8 @@ from __future__ import annotations
 import logging
 
 from aiogram import Bot, F, Router
-from aiogram.filters import Command
+from aiogram.filters import Command, StateFilter
+from aiogram.fsm.state import default_state
 from aiogram.types import Message
 
 from exchange.client_topics import NOTE_PREFIX, has_content
@@ -66,7 +67,9 @@ async def cmd_history(
     await message.answer_document(document, caption="🗂 Вся переписка и события заявок")
 
 
-@router.message()
+# Только вне ввода: пока сотрудник вводит реквизиты / курс / причину в этой теме,
+# его сообщения — ответы боту (обработчики support/admin/wallet), а не клиенту
+@router.message(StateFilter(default_state))
 async def staff_to_client(
     message: Message, settings: Settings, db: Database, panel: StaffPanel
 ) -> None:

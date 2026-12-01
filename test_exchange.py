@@ -1586,6 +1586,184 @@ class StaleOrderTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Никто не взял", stale_hold_alert(order, hours=8, owner=None))
 
 
+class TopicInputIntegrationTests(unittest.IsolatedAsyncioTestCase):
+    """
+    Сквозной сценарий в теме клиента (диспетчер бота, Telegram подменён):
+    сотрудник выдаёт реквизиты прямо в теме, а не в личке.
+    """
+
+    GROUP = -100500
+    THREAD = 77
+
+    async def asyncSetUp(self) -> None:
+        from datetime import datetime, timezone
+
+        from aiogram import Bot, Dispatcher
+        from aiogram.client.session.base import BaseSession
+        from aiogram.fsm.storage.memory import MemoryStorage
+        from aiogram.fsm.strategy import FSMStrategy
+        from aiogram.methods import (
+            AnswerCallbackQuery, CopyMessage, CreateForumTopic, GetMe, SendMessage,
+        )
+        from aiogram.types import Chat, ForumTopic, Message, MessageId, User
+
+        from exchange.context import AppContext, ContextMiddleware
+        from exchange.handlers import setup_routers
+        from exchange.rates import RateService
+        from exchange.screen import setup_screen
+        from exchange.staff_panel import StaffPanel
+
+        calls = self.calls = []
+        thread_id = self.THREAD
+
+        class FakeSession(BaseSession):
+            async def make_request(self, bot, method, timeout=None):
+                calls.append(method)
+                now = datetime.now(timezone.utc)
+                if isinstance(method, SendMessage):
+                    private = method.chat_id > 0
+                    return Message(
+                        message_id=len(calls), date=now,
+                        chat=Chat(id=method.chat_id, type="private" if private else "supergroup"),
+                        text=method.text, message_thread_id=method.message_thread_id,
+                    )
+                if isinstance(method, CreateForumTopic):
+                    return ForumTopic(message_thread_id=thread_id, name=method.name, icon_color=0)
+                if isinstance(method, CopyMessage):
+                    return MessageId(message_id=len(calls))
+                if isinstance(method, GetMe):
+                    return User(id=999, is_bot=True, first_name="bot", username="testbot")
+                if isinstance(method, AnswerCallbackQuery):
+                    return True
+                return True
+
+            async def stream_content(self, *a, **kw):
+                yield b""
+
+            async def close(self):
+                pass
+
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        settings = _settings(
+            database_path=db_path, staff_chat_id=self.GROUP, staff_topic_mode="client",
+        )
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.bot = Bot("123:abc", session=FakeSession())
+        panel = StaffPanel(self.bot, settings, self.db)
+        panel._forum = True
+        self.orders = OrderService(
+            db=self.db, settings=settings, receipt_checker=MockReceiptChecker(),
+            on_change=panel.sync,
+        )
+        ctx = AppContext(settings=settings, db=self.db, orders=self.orders,
+                         rates=RateService(settings), panel=panel)
+        self.dp = Dispatcher(storage=MemoryStorage(), fsm_strategy=FSMStrategy.USER_IN_TOPIC)
+        self.dp.update.middleware(ContextMiddleware(ctx))
+        setup_screen(self.bot, self.dp)
+        setup_routers(self.dp)
+        self.upd = 0
+
+    async def asyncTearDown(self) -> None:
+        for router in list(self.dp.sub_routers):
+            router._parent_router = None
+        self.dp.sub_routers.clear()
+        await self.db.close()
+        self.tmp.cleanup()
+
+    async def _feed(self, user_id: int, *, data: str | None = None, text: str | None = None):
+        from datetime import datetime, timezone
+
+        from aiogram.types import CallbackQuery, Chat, Message, Update, User
+
+        self.upd += 1
+        user = User(id=user_id, is_bot=False, first_name=f"S{user_id}", username=f"s{user_id}")
+        chat = Chat(id=self.GROUP, type="supergroup", is_forum=True)
+        now = datetime.now(timezone.utc)
+        topic = dict(message_thread_id=self.THREAD, is_topic_message=True)
+        if data is not None:
+            m = Message(message_id=500 + self.upd, date=now, chat=chat, text="card", **topic)
+            update = Update(update_id=self.upd, callback_query=CallbackQuery(
+                id=str(self.upd), from_user=user, chat_instance="x", message=m, data=data))
+        else:
+            update = Update(update_id=self.upd, message=Message(
+                message_id=600 + self.upd, date=now, chat=chat, from_user=user,
+                text=text, **topic))
+        await self.dp.feed_update(self.bot, update)
+
+    def _sent(self, chat_id):
+        from aiogram.methods import SendMessage
+
+        return [m for m in self.calls if isinstance(m, SendMessage) and m.chat_id == chat_id]
+
+    def _alerts(self):
+        from aiogram.methods import AnswerCallbackQuery
+
+        return [m.text for m in self.calls if isinstance(m, AnswerCallbackQuery) and m.show_alert]
+
+    async def test_requisites_entered_in_client_topic(self) -> None:
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        to_client_before = len(self._sent(10))
+
+        # 1. «Выдать реквизиты» в теме → вопрос в ту же тему, не в личку
+        await self._feed(2, data=f"support:req:{order.id}")
+        prompt = self._sent(self.GROUP)[-1]
+        self.assertEqual(prompt.message_thread_id, self.THREAD)
+        self.assertIn("ответьте здесь", prompt.text)
+        self.assertIn("Шаг 1 из 3", prompt.text)
+        self.assertEqual(self._sent(2), [])  # в личку ничего
+
+        # 2. Банк кнопкой; чужая кнопка не срабатывает
+        await self._feed(1, data="reqbank:0")
+        self.assertTrue(any("другой сотрудник" in (a or "") for a in self._alerts()))
+        await self._feed(2, data="reqbank:0")
+        self.assertIn("Шаг 2 из 3", self._sent(self.GROUP)[-1].text)
+        self.assertEqual(self._sent(self.GROUP)[-1].message_thread_id, self.THREAD)
+
+        # 3. Номер текстом в теме — это ответ боту, клиенту он не уходит
+        await self._feed(2, text="+7 900 123-45-67")
+        self.assertIn("Шаг 3 из 3", self._sent(self.GROUP)[-1].text)
+        self.assertEqual(len(self._sent(10)), to_client_before)
+
+        # 4. Получатель — пропустить, проверка, отправить клиенту
+        await self._feed(2, data="reqholder:skip")
+        self.assertIn("Проверьте реквизиты", self._sent(self.GROUP)[-1].text)
+        await self._feed(2, data="reqconfirm")
+        order = await self.db.get_order_by_id(order.id)
+        self.assertEqual(order.status, OrderStatus.AWAITING_PAYMENT)
+        self.assertIn("9001234567", order.requisites_detail.replace(" ", "").replace("-", ""))
+        client_msgs = self._sent(10)[to_client_before:]
+        self.assertEqual(len(client_msgs), 1)  # одна карточка с реквизитами
+        self.assertFalse(client_msgs[0].text.startswith("💬 <b>Поддержка</b>"))
+        self.assertIn("+7 900 123-45-67", client_msgs[0].text)
+
+        # 5. Ввод закончен — сообщение в теме снова уходит клиенту
+        await self._feed(2, text="Реквизиты отправил, ждём оплату")
+        last = self._sent(10)[-1]
+        self.assertTrue(last.text.startswith("💬 <b>Поддержка</b>"))
+        self.assertIn("ждём оплату", last.text)
+
+    async def test_cancel_input_button(self) -> None:
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        await self._feed(2, data=f"support:rate:{order.id}")
+        prompt = self._sent(self.GROUP)[-1]
+        self.assertIn("Введите новый курс", prompt.text)
+        buttons = [b.callback_data for row in prompt.reply_markup.inline_keyboard for b in row]
+        self.assertIn("staffinput:cancel", buttons)
+
+        await self._feed(1, data="staffinput:cancel")  # чужой ввод не отменить
+        self.assertTrue(any("другой сотрудник" in (a or "") for a in self._alerts()))
+        await self._feed(2, data="staffinput:cancel")
+        await self._feed(2, text="Здравствуйте!")
+        self.assertTrue(self._sent(10)[-1].text.startswith("💬 <b>Поддержка</b>"))  # снова переписка
+        self.assertEqual((await self.db.get_order_by_id(order.id)).rate, order.rate)
+
+
 class StatsTests(unittest.IsolatedAsyncioTestCase):
     async def test_stats_text(self) -> None:
         from exchange.stats import build_stats_text

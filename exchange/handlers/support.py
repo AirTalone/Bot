@@ -564,6 +564,9 @@ async def _finish_requisites(
 
 @router.callback_query(F.data == "reqcancel")
 async def support_req_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    if await state.get_state() is None:
+        await callback.answer("Ввод уже закрыт или его ведёт другой сотрудник", show_alert=True)
+        return
     await state.clear()
     await callback.answer("Отменено")
     await callback.message.answer(  # type: ignore[union-attr]
@@ -788,3 +791,16 @@ async def support_show_receipt(
         await callback.answer("Чека нет", show_alert=True)
         return
     await send_receipt(callback, bot, order, support_order_kb(order))
+
+
+@router.callback_query(
+    F.data.startswith(("reqbank:", "reqkind:", "reqholder:", "reqedit:"))
+    | (F.data == "reqconfirm")
+)
+async def support_req_not_yours(callback: CallbackQuery) -> None:
+    """Кнопку шага реквизитов нажал не тот, кто их вводит (в теме видят все)."""
+    await callback.answer(
+        "Этот ввод реквизитов уже закрыт или его ведёт другой сотрудник. "
+        "Чтобы выдать самому — «🏦 Выдать реквизиты» в карточке.",
+        show_alert=True,
+    )

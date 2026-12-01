@@ -8,6 +8,7 @@ from html import escape
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
+from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, ChatMemberUpdated, Message
 
 from exchange.config import Settings
@@ -15,6 +16,7 @@ from exchange.db import Database
 from exchange.keyboards import support_order_kb
 from exchange.services import OrderError, OrderService
 from exchange.staff_panel import (
+    STAFF_INPUT_CANCEL,
     StaffPanel,
     display_name,
     is_group_callback,
@@ -24,6 +26,20 @@ from exchange.stats import build_stats_text
 
 logger = logging.getLogger(__name__)
 router = Router(name="staff")
+
+
+@router.callback_query(F.data == STAFF_INPUT_CANCEL)
+async def staff_input_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """«✖️ Отменить ввод» под вопросом в теме: сообщения снова уходят клиенту."""
+    if await state.get_state() is None:
+        await callback.answer("Ввод уже закрыт или его ведёт другой сотрудник", show_alert=True)
+        return
+    await state.clear()
+    await callback.answer("Ввод отменён")
+    try:
+        await callback.message.edit_reply_markup(reply_markup=None)  # type: ignore[union-attr]
+    except Exception:
+        pass
 
 
 @router.callback_query(F.data.startswith("staff:take:"))

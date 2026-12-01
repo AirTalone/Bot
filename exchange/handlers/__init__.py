@@ -1,4 +1,6 @@
 from aiogram import Dispatcher, F
+from aiogram.filters import Filter
+from aiogram.types import Message
 
 from exchange.handlers import (
     admin,
@@ -13,16 +15,33 @@ from exchange.handlers import (
 )
 
 
+class PrivateOrTopicInput(Filter):
+    """
+    Личка — всегда. Группа — только если сотрудник сейчас что-то вводит
+    в этой теме (реквизиты, курс, причина, TxID…): кнопку нажали в теме,
+    ответы пишутся туда же.
+    """
+
+    async def __call__(self, message: Message, raw_state: str | None = None) -> bool:
+        if message.chat.type == "private":
+            return True
+        return raw_state is not None and message.chat.type in {"group", "supergroup"}
+
+
 def setup_routers(dp: Dispatcher) -> None:
-    # Сообщения клиентов/саппорта/админа — только в личке с ботом.
-    # В рабочей группе работают кнопки карточек и команды /stats, /chatid (роутер staff).
-    for module in (common, client, wallet, support, admin, fallback):
+    # Сообщения клиентов — только в личке с ботом.
+    # В рабочей группе: кнопки карточек, команды /stats, /chatid (роутер staff),
+    # переписка в теме клиента (client_chat) и ввод сотрудника в теме (support/admin/wallet).
+    for module in (common, client, fallback):
         module.router.message.filter(F.chat.type == "private")
+    for module in (wallet, support, admin):
+        module.router.message.filter(PrivateOrTopicInput())
 
     dp.include_router(staff.router)
     # /cc и /cctoken — раньше всех: работают в любом состоянии диалога
     dp.include_router(cc_admin.router)
-    # Ответы сотрудников из темы клиента → клиенту (группа-форум)
+    # Ответы сотрудников из темы клиента → клиенту (группа-форум).
+    # Пока сотрудник вводит что-то в теме, его сообщения идут дальше — в support/admin/wallet
     dp.include_router(client_chat.router)
     dp.include_router(common.router)
     dp.include_router(client.router)

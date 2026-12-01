@@ -545,10 +545,19 @@ async def start_staff_input(
     reply_markup=None,
 ) -> bool:
     """
-    Начать ввод текста в личке с ботом. Если кнопку нажали в группе —
-    вопрос придёт в личные сообщения.
+    Начать ввод текста сотрудником.
+    - Кнопку нажали в теме группы-форума → вопрос в эту же тему, ответы — там же
+      (состояние ввода своё для каждой темы; пока сотрудник вводит, его сообщения
+      в теме клиенту не уходят).
+    - В личке или в группе без тем → вопрос в личку с ботом.
     """
     user_id = callback.from_user.id
+    thread = topic_thread(callback)
+    if thread is not None:
+        return await _start_topic_input(
+            callback, state, bot, thread=thread, new_state=new_state,
+            data=data, text=text, reply_markup=reply_markup,
+        )
     ctx = dm_state(state, bot, user_id)
     await ctx.set_state(new_state)
     await ctx.set_data(data)
@@ -612,3 +621,66 @@ async def open_bot_chat(callback: CallbackQuery, bot: Bot) -> None:
 
 def is_group_callback(callback: CallbackQuery) -> bool:
     return callback.message is not None and callback.message.chat.type != "private"
+
+
+# Кнопка «бросить ввод» в теме — чтобы сотрудник не застрял: пока ввод не закончен,
+# его сообщения в этой теме считаются ответами боту, а не клиенту
+STAFF_INPUT_CANCEL = "staffinput:cancel"
+
+
+def topic_thread(callback: CallbackQuery) -> int | None:
+    """Тема группы-форума, где нажали кнопку (None — личка, General или без тем)."""
+    msg = callback.message
+    if msg is None or not is_group_callback(callback):
+        return None
+    if not getattr(msg, "is_topic_message", False):
+        return None
+    return getattr(msg, "message_thread_id", None)
+
+
+def topic_state(state: FSMContext, bot: Bot, *, chat_id: int, user_id: int, thread: int) -> FSMContext:
+    """Состояние ввода сотрудника в конкретной теме (как FSMStrategy.USER_IN_TOPIC)."""
+    key = StorageKey(bot_id=bot.id, chat_id=chat_id, user_id=user_id, thread_id=thread)
+    return FSMContext(storage=state.storage, key=key)
+
+
+def staff_input_cancel_kb():
+    from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+    return InlineKeyboardMarkup(
+        inline_keyboard=[[InlineKeyboardButton(text="✖️ Отменить ввод", callback_data=STAFF_INPUT_CANCEL)]]
+    )
+
+
+async def _start_topic_input(
+    callback: CallbackQuery,
+    state: FSMContext,
+    bot: Bot,
+    *,
+    thread: int,
+    new_state: State,
+    data: dict,
+    text: str,
+    reply_markup,
+) -> bool:
+    chat_id = callback.message.chat.id  # type: ignore[union-attr]
+    user = callback.from_user
+    ctx = topic_state(state, bot, chat_id=chat_id, user_id=user.id, thread=thread)
+    await ctx.set_state(new_state)
+    await ctx.set_data(data)
+    who = f"✍️ <b>{escape(display_name(user))}</b> — ответьте здесь, в теме\n"
+    try:
+        await bot.send_message(
+            chat_id,
+            who + text,
+            parse_mode="HTML",
+            message_thread_id=thread,
+            reply_markup=reply_markup or staff_input_cancel_kb(),
+        )
+    except Exception:
+        logger.exception("topic input prompt failed")
+        await ctx.clear()
+        await callback.answer("Не получилось задать вопрос в теме", show_alert=True)
+        return False
+    await callback.answer()
+    return True
