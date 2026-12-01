@@ -123,6 +123,22 @@ ALLOWED_TRANSITIONS: dict[OrderStatus, frozenset[OrderStatus]] = {
 }
 
 
+# Таймер ORDER_MAX_AGE_HOURS (8 ч от создания):
+# не оплаченные — отменяются автоматически (деньги клиент ещё не переводил)
+STALE_AUTO_CANCEL: frozenset[OrderStatus] = frozenset(
+    {OrderStatus.AWAITING_REQUISITES, OrderStatus.AWAITING_PAYMENT}
+)
+# клиент мог уже оплатить — не отменяем, только один алерт «висит больше 8 ч»
+STALE_ALERT_ONLY: frozenset[OrderStatus] = frozenset(
+    {
+        OrderStatus.CHECKING_RECEIPT,
+        OrderStatus.RECEIPT_REJECTED,
+        OrderStatus.AWAITING_SUPPORT_REVIEW,
+        OrderStatus.AWAITING_PAYOUT,
+        OrderStatus.DISPUTED,
+    }
+)
+
 CLIENT_VISIBLE_ACTIVE: frozenset[OrderStatus] = frozenset(
     {
         OrderStatus.AWAITING_REQUISITES,

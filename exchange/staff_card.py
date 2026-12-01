@@ -163,6 +163,37 @@ def staff_rate_text(rates, settings) -> str:
     return "\n".join(lines)
 
 
+def _order_line(order: Order) -> str:
+    user = (
+        f"@{escape(order.client_username)}"
+        if order.client_username
+        else f"id {order.client_tg_id}"
+    )
+    created = order.created_at.astimezone(MOSCOW_TZ).strftime("%d.%m %H:%M")
+    return f"Клиент: {user} · {fmt_rub(order.amount_rub)} ₽\nСоздана: {created} МСК"
+
+
+def stale_cancel_alert(order: Order, *, hours: float, was: OrderStatus) -> str:
+    """Чат инфы: неоплаченная заявка отменена по таймеру."""
+    from exchange.statuses import STATUS_LABELS_RU
+
+    return (
+        f"⏰ <b>Заявка {order.public_id} отменена по таймеру</b>\n"
+        f"Не оплачена за {hours:g} ч (была: {STATUS_LABELS_RU.get(was, was.value)})\n"
+        + _order_line(order)
+    )
+
+
+def stale_hold_alert(order: Order, *, hours: float, owner: str | None) -> str:
+    """Чат инфы: оплаченная заявка висит дольше таймера — не отменяем."""
+    return (
+        f"⏰ <b>Заявка {order.public_id} висит больше {hours:g} ч</b>\n"
+        f"Статус: {escape(order.status_label)} — не отменена: клиент мог уже оплатить\n"
+        + _order_line(order)
+        + (f"\nВедёт: {escape(owner)}" if owner else "\nНикто не взял")
+    )
+
+
 def staff_card(
     order: Order, *, owner: tuple[int, str] | None = None, show_owner: bool = False
 ) -> str:

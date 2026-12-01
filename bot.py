@@ -13,6 +13,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+from typing import Awaitable, Callable
 
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
@@ -31,6 +32,7 @@ from exchange.payment_timer import setup_payment_timer
 from exchange.receipt import build_receipt_checker
 from exchange.screen import setup_screen
 from exchange.services import OrderService
+from exchange.staff_card import stale_cancel_alert, stale_hold_alert
 from exchange.staff_panel import StaffPanel
 from exchange.statuses import CLIENT_VISIBLE_ACTIVE
 
@@ -50,22 +52,48 @@ if not os.path.exists(ENV_FILE):
 logger.info("Настройки загружены из %s", ENV_FILE)
 
 
-async def expire_loop(orders: OrderService, bot: Bot, interval_sec: int = 60) -> None:
+async def _notify_client(bot: Bot, order) -> None:
+    try:
+        await bot.send_message(
+            order.client_tg_id,
+            client_card(order),
+            parse_mode="HTML",
+            reply_markup=client_order_kb(order),
+        )
+    except Exception:
+        logger.exception("client notify failed for %s", order.public_id)
+
+
+async def expire_loop(
+    orders: OrderService,
+    bot: Bot,
+    db: Database,
+    send_info: Callable[[str], Awaitable[None]],
+    interval_sec: int = 60,
+) -> None:
+    hours = orders.settings.order_max_age_hours
     while True:
+        # 1. Не оплатил за 30 (60) мин после реквизитов → «Истекла»
         try:
-            expired = await orders.expire_overdue()
-            for order in expired:
-                try:
-                    await bot.send_message(
-                        order.client_tg_id,
-                        client_card(order),
-                        parse_mode="HTML",
-                        reply_markup=client_order_kb(order),
-                    )
-                except Exception:
-                    logger.exception("expire notify failed for %s", order.public_id)
+            for order in await orders.expire_overdue():
+                await _notify_client(bot, order)
         except Exception:
-            logger.exception("expire_loop error")
+            logger.exception("expire_loop: payment deadline error")
+
+        # 2. Заявке больше ORDER_MAX_AGE_HOURS (8 ч): не оплачена → отмена,
+        #    оплачена (чек / выплата / спор) → только алерт, один раз
+        try:
+            cancelled, stale = await orders.handle_stale()
+            for order, was in cancelled:
+                await _notify_client(bot, order)
+                await send_info(stale_cancel_alert(order, hours=hours, was=was))
+            for order in stale:
+                owner = await db.get_owner(order.id)
+                await send_info(
+                    stale_hold_alert(order, hours=hours, owner=owner[1] if owner else None)
+                )
+        except Exception:
+            logger.exception("expire_loop: stale orders error")
         await asyncio.sleep(interval_sec)
 
 
@@ -104,8 +132,8 @@ async def main() -> None:
     rate_service = RateService(settings, cc_store=cc_store)
     bot = Bot(token=settings.bot_token)
 
-    async def cc_alert(text: str) -> None:
-        # Курс CC сломался / починился → чат инфы (INFO_CHAT_ID);
+    async def send_info(text: str) -> None:
+        # Алерты (курс CC, заявки по таймеру) → чат инфы (INFO_CHAT_ID);
         # не задан или не получилось — всем админам в личку
         if settings.info_chat_id is not None:
             try:
@@ -113,16 +141,16 @@ async def main() -> None:
                 return
             except Exception:
                 logger.exception(
-                    "CC alert to INFO_CHAT_ID=%s failed — шлю админам",
+                    "Alert to INFO_CHAT_ID=%s failed — шлю админам",
                     settings.info_chat_id,
                 )
         for admin_id in settings.admin_ids:
             try:
                 await bot.send_message(admin_id, text, parse_mode="HTML")
             except Exception:
-                logger.exception("CC alert to admin %s failed", admin_id)
+                logger.exception("Alert to admin %s failed", admin_id)
 
-    rate_service.on_alert = cc_alert
+    rate_service.on_alert = send_info
     await rate_service.refresh()
     order_service = OrderService(
         db=db,
@@ -177,7 +205,7 @@ async def main() -> None:
     )
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
 
-    expire_task = asyncio.create_task(expire_loop(order_service, bot))
+    expire_task = asyncio.create_task(expire_loop(order_service, bot, db, send_info))
     rates_task = asyncio.create_task(
         rates_loop(rate_service, settings.rate_refresh_sec)
     )

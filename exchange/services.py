@@ -19,7 +19,12 @@ from exchange.rates.pricing import (
     round_usdt_amount,
 )
 from exchange.receipt.base import ReceiptCheckResult, ReceiptChecker
-from exchange.statuses import OrderStatus, can_transition
+from exchange.statuses import (
+    STALE_ALERT_ONLY,
+    STALE_AUTO_CANCEL,
+    OrderStatus,
+    can_transition,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -470,3 +475,34 @@ class OrderService:
     @_notifies
     async def expire_overdue(self) -> list[Order]:
         return await self.db.expire_overdue()
+
+    async def handle_stale(
+        self, now=None
+    ) -> tuple[list[tuple[Order, OrderStatus]], list[Order]]:
+        """
+        Таймер ORDER_MAX_AGE_HOURS от создания заявки.
+        Returns: ([(отменённая, статус до отмены)], [оплаченные «висят» — алерт один раз]).
+        """
+        hours = self.settings.order_max_age_hours
+        if hours <= 0:
+            return [], []
+        before = (now or utcnow()) - timedelta(hours=hours)
+        cancelled: list[tuple[Order, OrderStatus]] = []
+        for order in await self.db.list_created_before(STALE_AUTO_CANCEL, before):
+            was = order.status
+            try:
+                order = await self.cancel(
+                    order, reason=f"Не оплачена за {hours:g} ч — отменена автоматически"
+                )
+            except OrderError:
+                continue
+            logger.info("Заявка %s отменена по таймеру %g ч", order.public_id, hours)
+            cancelled.append((order, was))
+        stale: list[Order] = []
+        for order in await self.db.list_created_before(STALE_ALERT_ONLY, before):
+            extra = dict(order.extra or {})
+            if extra.get("stale_alerted"):
+                continue
+            extra["stale_alerted"] = True
+            stale.append(await self.db.update_fields(order.id, extra=extra))
+        return cancelled, stale

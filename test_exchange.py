@@ -31,6 +31,7 @@ def _settings(**overrides) -> Settings:
         max_amount_rub=100000.0,
         payment_ttl_minutes=30,
         payment_ttl_extended_minutes=60,
+        order_max_age_hours=8.0,
         receipt_provider="mock",
         receipt_api_url="",
         receipt_api_key="",
@@ -1456,6 +1457,25 @@ class ClientTopicsTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await relay_to_support(staff, self.settings, self.panel))
         self.assertEqual(len(await self.db.list_chat_log(10)), 1)
 
+    async def test_bot_service_messages_are_deleted(self) -> None:
+        from aiogram.types import ForumTopicEdited
+
+        from exchange.handlers.client_chat import hide_bot_service_message
+
+        self.bot.id = 555
+
+        def service(mid, user_id):
+            return _tg_message(
+                chat_id=self.GROUP, user_id=user_id, thread=77, chat_type="supergroup",
+                message_id=mid, forum_topic_edited=ForumTopicEdited(name="💳 @c"),
+            )
+
+        await hide_bot_service_message(service(70, 555), self.settings, self.bot)
+        await hide_bot_service_message(service(71, 2), self.settings, self.bot)  # человек
+        other = _settings(staff_chat_id=-1, staff_topic_mode="client")
+        await hide_bot_service_message(service(72, 555), other, self.bot)  # чужая группа
+        self.assertEqual(self._of("delete"), [("delete", 70)])
+
     def test_ack_throttled_and_help_text(self) -> None:
         from exchange.handlers.common import help_text
 
@@ -1468,6 +1488,102 @@ class ClientTopicsTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("@Georgina771", text)
         old = help_text(_settings(staff_topic_mode="order"))
         self.assertIn("@Georgina771", old)
+
+
+class StaleOrderTests(unittest.IsolatedAsyncioTestCase):
+    """ORDER_MAX_AGE_HOURS: неоплаченная заявка старше 8 ч — отмена, оплаченная — алерт."""
+
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.settings = _settings(database_path=db_path)
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.changed = []
+
+        async def on_change(order):
+            self.changed.append((order.public_id, order.status))
+
+        self.orders = OrderService(
+            db=self.db, settings=self.settings,
+            receipt_checker=MockReceiptChecker(), on_change=on_change,
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.db.close()
+        self.tmp.cleanup()
+
+    async def _order(self, client_id, *, hours_ago, status=None):
+        from datetime import timedelta
+
+        from exchange.models import iso, utcnow
+
+        order = await self.orders.create_order(
+            client_tg_id=client_id, client_username=f"c{client_id}",
+            amount_rub=25000, usdt_address="",
+        )
+        if status is not None:
+            order = await self.db.update_fields(order.id, status=status)
+        await self.db.conn.execute(
+            "UPDATE orders SET created_at = ? WHERE id = ?",
+            (iso(utcnow() - timedelta(hours=hours_ago)), order.id),
+        )
+        await self.db.conn.commit()
+        return await self.db.get_order_by_id(order.id)
+
+    async def test_unpaid_cancelled_paid_only_alerted_once(self) -> None:
+        old_new = await self._order(1, hours_ago=9)
+        old_pay = await self._order(2, hours_ago=9, status=OrderStatus.AWAITING_PAYMENT)
+        fresh = await self._order(3, hours_ago=1)
+        paid = await self._order(4, hours_ago=9, status=OrderStatus.AWAITING_PAYOUT)
+        review = await self._order(5, hours_ago=8.5, status=OrderStatus.AWAITING_SUPPORT_REVIEW)
+        self.changed.clear()
+
+        cancelled, stale = await self.orders.handle_stale()
+        self.assertEqual(
+            [(o.public_id, was) for o, was in cancelled],
+            [(old_new.public_id, OrderStatus.AWAITING_REQUISITES),
+             (old_pay.public_id, OrderStatus.AWAITING_PAYMENT)],
+        )
+        for order, _ in cancelled:
+            self.assertEqual(order.status, OrderStatus.CANCELLED)
+            self.assertIn("Не оплачена за 8 ч", order.cancel_reason)
+        # Панель и тема клиента узнали об отмене
+        self.assertIn((old_new.public_id, OrderStatus.CANCELLED), self.changed)
+        # Оплаченные не отменены — только алерт
+        self.assertEqual({o.public_id for o in stale}, {paid.public_id, review.public_id})
+        self.assertEqual(
+            (await self.db.get_order_by_id(paid.id)).status, OrderStatus.AWAITING_PAYOUT
+        )
+        self.assertEqual(
+            (await self.db.get_order_by_id(fresh.id)).status, OrderStatus.AWAITING_REQUISITES
+        )
+
+        # Повторный проход: ничего нового
+        cancelled, stale = await self.orders.handle_stale()
+        self.assertEqual((cancelled, stale), ([], []))
+
+    async def test_disabled_with_zero(self) -> None:
+        from dataclasses import replace
+
+        await self._order(1, hours_ago=100)
+        self.orders.settings = replace(self.settings, order_max_age_hours=0)
+        self.assertEqual(await self.orders.handle_stale(), ([], []))
+
+    async def test_alert_texts(self) -> None:
+        from exchange.staff_card import stale_cancel_alert, stale_hold_alert
+
+        order = await self._order(1, hours_ago=9)
+        text = stale_cancel_alert(order, hours=8, was=OrderStatus.AWAITING_REQUISITES)
+        self.assertIn(f"{order.public_id} отменена по таймеру", text)
+        self.assertIn("Не оплачена за 8 ч", text)
+        self.assertIn("Ожидает реквизиты", text)
+        self.assertIn("@c1", text)
+        hold = stale_hold_alert(order, hours=8, owner="@olya")
+        self.assertIn("висит больше 8 ч", hold)
+        self.assertIn("не отменена", hold)
+        self.assertIn("Ведёт: @olya", hold)
+        self.assertIn("Никто не взял", stale_hold_alert(order, hours=8, owner=None))
 
 
 class StatsTests(unittest.IsolatedAsyncioTestCase):

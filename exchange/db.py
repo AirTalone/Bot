@@ -679,6 +679,23 @@ class Database:
         rows = await cursor.fetchall()
         return [(int(r["tg_id"]), r["username"], str(r["added_at"])) for r in rows]
 
+    async def list_created_before(
+        self, statuses: Iterable[OrderStatus], before: datetime
+    ) -> list[Order]:
+        """Заявки с этими статусами, созданные раньше before."""
+        values = [OrderStatus(s).value for s in statuses]
+        if not values:
+            return []
+        if before.tzinfo is None:
+            before = before.replace(tzinfo=timezone.utc)
+        placeholders = ",".join("?" for _ in values)
+        cursor = await self.conn.execute(
+            f"SELECT * FROM orders WHERE status IN ({placeholders}) AND created_at < ? "
+            "ORDER BY id",
+            (*values, iso(before)),
+        )
+        return [_row_to_order(row) for row in await cursor.fetchall()]
+
     async def expire_overdue(self, now: datetime | None = None) -> list[Order]:
         now = now or utcnow()
         if now.tzinfo is None:
