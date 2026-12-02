@@ -153,7 +153,7 @@ def client_cancel_confirm_kb(order: Order, *, back_page: int | None = None) -> I
 def client_order_kb(order: Order, *, back_page: int | None = None) -> InlineKeyboardMarkup:
     """Кнопки карточки клиента. back_page — открыта из «Мои заявки» (кнопка «К списку»)."""
     rows: list[list[InlineKeyboardButton]] = []
-    if order.status == OrderStatus.AWAITING_PAYMENT:
+    if order.status in {OrderStatus.AWAITING_PAYMENT, OrderStatus.PAYMENT_TIMEOUT}:
         rows.append(
             [
                 InlineKeyboardButton(
@@ -182,6 +182,7 @@ def client_order_kb(order: Order, *, back_page: int | None = None) -> InlineKeyb
     if order.status in {
         OrderStatus.AWAITING_REQUISITES,
         OrderStatus.AWAITING_PAYMENT,
+        OrderStatus.PAYMENT_TIMEOUT,
         OrderStatus.RECEIPT_REJECTED,
     }:
         rows.append(
@@ -302,6 +303,14 @@ def _trust_row(order: Order) -> list[InlineKeyboardButton]:
     return [_btn("⭐ Сделать доверенным", f"staff:trust:{order.id}")]
 
 
+def order_ttl_minutes(order: Order) -> int:
+    """Сколько минут даёт «Продлить оплату» (PAYMENT_TTL_MINUTES — заложено в заявке)."""
+    try:
+        return int((order.extra or {}).get("payment_ttl_minutes") or 30)
+    except (TypeError, ValueError):
+        return 30
+
+
 def staff_order_kb(
     order: Order, *, in_group: bool = False, owner_id: int | None = None
 ) -> InlineKeyboardMarkup | None:
@@ -332,7 +341,12 @@ def staff_order_kb(
         rows.append([_btn("✅ Принять без видео (разово)", f"staff:novideo_once:{oid}")])
 
     # 1. Главное действие этапа
-    if order.status == OrderStatus.AWAITING_REQUISITES and (order.extra or {}).get("rate_pending"):
+    if order.status == OrderStatus.PAYMENT_TIMEOUT:
+        # Время оплаты вышло — решает саппорт
+        minutes = order_ttl_minutes(order)
+        rows.append([_btn(f"⏳ Продлить оплату (+{minutes} мин)", f"support:reopen:{oid}")])
+        rows.append([_btn("✖️ Отменить — время вышло", f"support:expcancel:{oid}")])
+    elif order.status == OrderStatus.AWAITING_REQUISITES and (order.extra or {}).get("rate_pending"):
         # Авто-курс на паузе: сначала курс, реквизиты — после
         rows.append([_btn("📈 Поставить курс", f"support:rate:{oid}")])
     elif order.status == OrderStatus.AWAITING_REQUISITES:

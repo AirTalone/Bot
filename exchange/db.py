@@ -898,10 +898,7 @@ class Database:
         rows = await cursor.fetchall()
         expired: list[Order] = []
         for row in rows:
-            order = await self.update_fields(
-                row["id"],
-                status=OrderStatus.EXPIRED,
-                cancel_reason="Истёк срок оплаты по реквизитам",
-            )
+            # Не закрываем: саппорт решает — продлить или отменить
+            order = await self.update_fields(row["id"], status=OrderStatus.PAYMENT_TIMEOUT)
             expired.append(order)
         return expired

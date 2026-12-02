@@ -64,6 +64,7 @@ TOPIC_ICONS: dict[OrderStatus, str] = {
     OrderStatus.COMPLETED: "✅",
     OrderStatus.CANCELLED: "❌",
     OrderStatus.EXPIRED: "⌛",
+    OrderStatus.PAYMENT_TIMEOUT: "⌛",
     OrderStatus.DISPUTED: "⚖️",
 }
 
@@ -78,6 +79,7 @@ STATUS_EVENTS: dict[OrderStatus, str] = {
     OrderStatus.COMPLETED: "✅ USDT выплачены — заявка закрыта",
     OrderStatus.CANCELLED: "❌ Заявка отменена",
     OrderStatus.EXPIRED: "⌛ Время оплаты истекло",
+    OrderStatus.PAYMENT_TIMEOUT: "⌛ <b>Время оплаты вышло</b> — продлите или отмените (кнопки в карточке)",
     OrderStatus.DISPUTED: "⚖️ <b>Заявка в споре</b>",
 }
 
@@ -148,6 +150,7 @@ class _TopicUnavailable(Exception):
 ATTENTION_STATUSES = frozenset(
     {
         OrderStatus.AWAITING_REQUISITES,
+        OrderStatus.PAYMENT_TIMEOUT,
         OrderStatus.AWAITING_SUPPORT_REVIEW,
         OrderStatus.RECEIPT_REJECTED,
         OrderStatus.AWAITING_PAYOUT,

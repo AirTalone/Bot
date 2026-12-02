@@ -144,7 +144,12 @@ class OrderService:
 
     async def _video_extra(self, client_tg_id: int, extra: dict) -> dict:
         # Комиссия сети при выводе — фиксируем в заявке (клиент получает на неё меньше)
-        extra = {**extra, "network_fee_usdt": self.settings.network_fee_usdt}
+        extra = {
+            **extra,
+            "network_fee_usdt": self.settings.network_fee_usdt,
+            # на сколько продлевает «⏳ Продлить оплату» после «время вышло»
+            "payment_ttl_minutes": self.settings.payment_ttl_minutes,
+        }
         """
         Доверенным клиентам видео не нужно. Если клиенту уже разово прощали видео —
         помечаем заявку: клиент увидит предупреждение, что сейчас видео обязательно.
@@ -367,6 +372,7 @@ class OrderService:
         if order.status not in {
             OrderStatus.AWAITING_PAYMENT,
             OrderStatus.RECEIPT_REJECTED,
+            OrderStatus.PAYMENT_TIMEOUT,  # оплатил с опозданием
         }:
             raise OrderError(
                 "Сейчас чек по этой заявке загрузить нельзя"
@@ -574,6 +580,23 @@ class OrderService:
                       "video_waived_by": by_tg_id})
         await self.db.add_video_waiver(order.client_tg_id, order.id, by_tg_id=by_tg_id)
         return await self.db.update_fields(order.id, extra=extra)
+
+    @_notifies
+    async def reopen_payment(self, order: Order, *, support_tg_id: int) -> Order:
+        """Время оплаты вышло → саппорт даёт ещё PAYMENT_TTL_MINUTES (от текущего момента)."""
+        if order.status != OrderStatus.PAYMENT_TIMEOUT:
+            raise OrderError("Продлить можно только заявку, у которой вышло время оплаты")
+        await self._transition(order, OrderStatus.AWAITING_PAYMENT)
+        deadline = utcnow() + timedelta(minutes=self.settings.payment_ttl_minutes)
+        extra = dict(order.extra or {})
+        for key in ("reminder_at", "reminder_msg_id"):
+            extra.pop(key, None)  # напоминания — заново от продления
+        extra["payment_reopened"] = int(extra.get("payment_reopened") or 0) + 1
+        extra["payment_reopened_by"] = support_tg_id
+        return await self.db.update_fields(
+            order.id, status=OrderStatus.AWAITING_PAYMENT,
+            payment_deadline_at=iso(deadline), extra=extra,
+        )
 
     @_notifies
     async def extend_payment(self, order: Order, *, support_tg_id: int) -> Order:

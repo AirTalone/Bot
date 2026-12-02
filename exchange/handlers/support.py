@@ -337,6 +337,47 @@ async def support_amount_finish(
     )
 
 
+@router.callback_query(F.data.startswith("support:reopen:"))
+async def support_reopen_payment(
+    callback: CallbackQuery, settings: Settings, orders: OrderService, db: Database,
+    bot: Bot, panel: StaffPanel,
+) -> None:
+    """Время оплаты вышло → ещё PAYMENT_TTL_MINUTES, клиенту — карточка оплаты."""
+    order = await _load_for_action(callback, settings, db, panel)
+    if order is None:
+        return
+    try:
+        order = await orders.reopen_payment(order, support_tg_id=callback.from_user.id)
+    except OrderError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    until = order.payment_deadline_at.astimezone(MOSCOW_TZ).strftime("%H:%M")
+    await callback.answer(f"Время на оплату продлено до {until} МСК")
+    await _notify_client(
+        bot, order, f"⏳ <b>Время на оплату продлено до {until} (МСК)</b>\n\n"
+    )
+
+
+@router.callback_query(F.data.startswith("support:expcancel:"))
+async def support_cancel_timeout(
+    callback: CallbackQuery, settings: Settings, orders: OrderService, db: Database,
+    bot: Bot, panel: StaffPanel,
+) -> None:
+    """Время оплаты вышло, клиент не оплатил → отменить одной кнопкой."""
+    order = await _load_for_action(callback, settings, db, panel)
+    if order is None:
+        return
+    try:
+        order = await orders.cancel(
+            order, reason="Время на оплату истекло", by_tg_id=callback.from_user.id
+        )
+    except OrderError as exc:
+        await callback.answer(str(exc), show_alert=True)
+        return
+    await callback.answer("Заявка отменена")
+    await _notify_client(bot, order)
+
+
 @router.callback_query(F.data.startswith("support:reject_margin:"))
 async def support_reject_margin(
     callback: CallbackQuery,

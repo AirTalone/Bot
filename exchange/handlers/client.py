@@ -676,6 +676,7 @@ async def client_upload_start(
     if order.status not in {
         OrderStatus.AWAITING_PAYMENT,
         OrderStatus.RECEIPT_REJECTED,
+        OrderStatus.PAYMENT_TIMEOUT,  # время вышло, но клиент успел оплатить
     }:
         await callback.answer("Сейчас чек загрузить нельзя", show_alert=True)
         return

@@ -27,6 +27,7 @@ STAFF_VIEW: dict[OrderStatus, tuple[str, str]] = {
     OrderStatus.COMPLETED: ("✅", "завершена"),
     OrderStatus.CANCELLED: ("❌", "отменена"),
     OrderStatus.EXPIRED: ("⌛", "истекла"),
+    OrderStatus.PAYMENT_TIMEOUT: ("⌛", "время оплаты вышло — продлите или отмените"),
     OrderStatus.DISPUTED: ("⚖️", "спор"),
 }
 
@@ -204,7 +205,9 @@ def stale_hold_alert(order: Order, *, hours: float, owner: str | None) -> str:
 
 # Шаги заявки: на каждом в карточке только то, что нужно для действия
 NEW = frozenset({OrderStatus.AWAITING_REQUISITES})
-PAYING = frozenset({OrderStatus.AWAITING_PAYMENT, OrderStatus.CHECKING_RECEIPT})
+PAYING = frozenset({
+    OrderStatus.AWAITING_PAYMENT, OrderStatus.CHECKING_RECEIPT, OrderStatus.PAYMENT_TIMEOUT,
+})
 REVIEW = frozenset(
     {OrderStatus.RECEIPT_REJECTED, OrderStatus.AWAITING_SUPPORT_REVIEW, OrderStatus.DISPUTED}
 )
@@ -293,6 +296,9 @@ def staff_card(
         if order.requisites_holder:
             req.append(escape(order.requisites_holder))
         lines.append("🏦 Реквизиты: " + " · ".join(req))
+    if status == OrderStatus.PAYMENT_TIMEOUT and order.payment_deadline_at:
+        ended = order.payment_deadline_at.astimezone(MOSCOW_TZ).strftime("%H:%M")
+        lines.append(f"⌛ Время оплаты вышло в {ended} МСК — продлите или отмените")
     if status == OrderStatus.AWAITING_PAYMENT and order.payment_deadline_at:
         deadline = order.payment_deadline_at.astimezone(MOSCOW_TZ).strftime("%H:%M")
         extended = " (продлено)" if extra.get("deadline_extended") else ""

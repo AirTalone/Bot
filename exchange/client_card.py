@@ -38,6 +38,7 @@ STATUS_VIEW: dict[OrderStatus, tuple[str, str]] = {
     OrderStatus.COMPLETED: ("🎉", "Обмен завершён"),
     OrderStatus.CANCELLED: ("❌", "Заявка отменена"),
     OrderStatus.EXPIRED: ("⌛", "Время оплаты истекло"),
+    OrderStatus.PAYMENT_TIMEOUT: ("⌛", "Время на оплату вышло"),
     OrderStatus.DISPUTED: ("⚖️", "Заявка на разборе"),
 }
 
@@ -45,7 +46,7 @@ STATUS_VIEW: dict[OrderStatus, tuple[str, str]] = {
 STEPS: list[tuple[str, frozenset[OrderStatus]]] = [
     ("Заявка создана", frozenset()),
     ("Подбор реквизитов", frozenset({OrderStatus.AWAITING_REQUISITES})),
-    ("Оплата", frozenset({OrderStatus.AWAITING_PAYMENT})),
+    ("Оплата", frozenset({OrderStatus.AWAITING_PAYMENT, OrderStatus.PAYMENT_TIMEOUT})),
     (
         "Проверка оплаты",
         frozenset(
@@ -240,6 +241,12 @@ def _next_step_hint(order: Order) -> str:
         reason = escape(_clean_reason(order.cancel_reason))
         text = f"Причина: {reason}\n" if reason else ""
         return text + "Если обмен ещё нужен — создайте новую заявку."
+    if status == OrderStatus.PAYMENT_TIMEOUT:
+        return (
+            "Если вы уже оплатили — нажмите «✅ Я оплатил» и пришлите чек.\n"
+            "Если ещё не оплатили — пока не переводите: оператор продлит время "
+            "или отменит заявку и напишет вам здесь."
+        )
     if status == OrderStatus.EXPIRED:
         return (
             "Реквизиты этой заявки больше не действуют — не переводите по ним деньги.\n"

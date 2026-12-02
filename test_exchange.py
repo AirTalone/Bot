@@ -3815,5 +3815,99 @@ class ChangeAmountTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(OrderError):
             await self.orders.change_amount(order, amount_rub=30000, support_tg_id=2)
 
+class PaymentTimeoutTests(unittest.IsolatedAsyncioTestCase):
+    """Время оплаты вышло: заявка не закрывается — саппорт продлевает или отменяет."""
+
+    async def asyncSetUp(self) -> None:
+        from datetime import timedelta
+
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.orders = OrderService(
+            db=self.db, settings=_settings(database_path=db_path), receipt_checker=MockReceiptChecker()
+        )
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        order = await self.orders.assign_requisites(
+            order, support_tg_id=2, requisites=Requisites(bank="Сбер", detail="+7900")
+        )
+        from exchange.models import iso, utcnow
+
+        await self.db.update_fields(
+            order.id, payment_deadline_at=iso(utcnow() - timedelta(minutes=1)),
+            extra={**order.extra, "reminder_at": iso(utcnow())},
+        )
+        [self.order] = await self.orders.expire_overdue()
+
+    async def asyncTearDown(self) -> None:
+        await self.db.close()
+        self.tmp.cleanup()
+
+    def _buttons(self, kb):
+        return [b.callback_data for row in kb.inline_keyboard for b in row]
+
+    async def test_timeout_is_not_closed(self) -> None:
+        from exchange.client_card import client_card
+        from exchange.keyboards import client_order_kb, staff_order_kb
+        from exchange.staff_card import staff_card
+
+        o = self.order
+        self.assertEqual(o.status, OrderStatus.PAYMENT_TIMEOUT)
+        self.assertIsNone(o.cancel_reason)
+        # Сотрудник: «Продлить» и «Отменить — время вышло»
+        buttons = self._buttons(staff_order_kb(o))
+        self.assertEqual(buttons[:2], [f"support:reopen:{o.id}", f"support:expcancel:{o.id}"])
+        self.assertIn("Продлить оплату (+30 мин)", staff_order_kb(o).inline_keyboard[0][0].text)
+        self.assertIn("продлите или отмените", staff_card(o))
+        # Клиент: может прислать чек, если оплатил; новую заявку пока не создать
+        self.assertIn("Если вы уже оплатили", client_card(o))
+        self.assertIn(f"client:upload:{o.id}", self._buttons(client_order_kb(o)))
+        with self.assertRaises(OrderError):
+            await self.orders.create_order(
+                client_tg_id=10, client_username="c", amount_rub=5000, usdt_address="",
+            )
+
+    async def test_reopen_and_cancel(self) -> None:
+        from datetime import timedelta
+
+        from exchange.models import utcnow
+
+        order = await self.orders.reopen_payment(self.order, support_tg_id=2)
+        self.assertEqual(order.status, OrderStatus.AWAITING_PAYMENT)
+        left = order.payment_deadline_at - utcnow()
+        self.assertTrue(timedelta(minutes=29) < left <= timedelta(minutes=30))
+        self.assertNotIn("reminder_at", order.extra)  # напоминания — заново
+        self.assertEqual(order.extra["payment_reopened"], 1)
+        # Снова вышло → отмена одной кнопкой
+        await self.db.update_fields(order.id, status=OrderStatus.PAYMENT_TIMEOUT)
+        order = await self.db.get_order_by_id(order.id)
+        order = await self.orders.cancel(order, reason="Время на оплату истекло", by_tg_id=2)
+        self.assertEqual(order.status, OrderStatus.CANCELLED)
+        with self.assertRaises(OrderError):
+            await self.orders.reopen_payment(order, support_tg_id=2)
+
+    async def test_late_receipt_and_stale(self) -> None:
+        from datetime import timedelta
+
+        from exchange.models import utcnow
+
+        # Клиент оплатил с опозданием — чек принимается
+        order, _ = await self.orders.submit_receipt(
+            self.order, file_id="f", file_unique_id="u", file_bytes=b"ok",
+            filename="чек.pdf", mime_type="application/pdf",
+        )
+        self.assertEqual(order.status, OrderStatus.AWAITING_SUPPORT_REVIEW)
+
+        # Никто не решил за 8 ч — отменяется по таймеру
+        other = await self.orders.create_order(
+            client_tg_id=11, client_username="d", amount_rub=5000, usdt_address="",
+        )
+        await self.db.update_fields(other.id, status=OrderStatus.PAYMENT_TIMEOUT)
+        cancelled, _ = await self.orders.handle_stale(now=utcnow() + timedelta(hours=9))
+        self.assertIn(other.id, [o.id for o, _ in cancelled])
+
 if __name__ == "__main__":
     unittest.main()

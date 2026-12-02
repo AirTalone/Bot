@@ -33,8 +33,12 @@ class OrderStatus(str, Enum):
     # Заявка отменена клиентом, саппортом или админом.
     CANCELLED = "cancelled"
 
-    # Истёк таймер оплаты после выдачи реквизитов.
+    # Истёк таймер оплаты после выдачи реквизитов (старый финальный статус).
     EXPIRED = "expired"
+
+    # Время оплаты вышло — заявка НЕ закрыта: саппорт решает (продлить / отменить),
+    # клиент, который уже оплатил, может прислать чек.
+    PAYMENT_TIMEOUT = "payment_timeout"
 
     # Спор: клиент/саппорт эскалировали, нужна ручная разборка админом.
     DISPUTED = "disputed"
@@ -50,6 +54,7 @@ STATUS_LABELS_RU: dict[OrderStatus, str] = {
     OrderStatus.COMPLETED: "Завершена",
     OrderStatus.CANCELLED: "Отменена",
     OrderStatus.EXPIRED: "Истекла",
+    OrderStatus.PAYMENT_TIMEOUT: "Время оплаты вышло",
     OrderStatus.DISPUTED: "Спор",
 }
 
@@ -67,6 +72,15 @@ ALLOWED_TRANSITIONS: dict[OrderStatus, frozenset[OrderStatus]] = {
             OrderStatus.CHECKING_RECEIPT,
             OrderStatus.CANCELLED,
             OrderStatus.EXPIRED,
+            OrderStatus.PAYMENT_TIMEOUT,
+            OrderStatus.DISPUTED,
+        }
+    ),
+    OrderStatus.PAYMENT_TIMEOUT: frozenset(
+        {
+            OrderStatus.AWAITING_PAYMENT,  # саппорт продлил время
+            OrderStatus.CHECKING_RECEIPT,  # клиент оплатил с опозданием — прислал чек
+            OrderStatus.CANCELLED,
             OrderStatus.DISPUTED,
         }
     ),
@@ -126,7 +140,7 @@ ALLOWED_TRANSITIONS: dict[OrderStatus, frozenset[OrderStatus]] = {
 # Таймер ORDER_MAX_AGE_HOURS (8 ч от создания):
 # не оплаченные — отменяются автоматически (деньги клиент ещё не переводил)
 STALE_AUTO_CANCEL: frozenset[OrderStatus] = frozenset(
-    {OrderStatus.AWAITING_REQUISITES, OrderStatus.AWAITING_PAYMENT}
+    {OrderStatus.AWAITING_REQUISITES, OrderStatus.AWAITING_PAYMENT, OrderStatus.PAYMENT_TIMEOUT}
 )
 # клиент мог уже оплатить — не отменяем, только один алерт «висит больше 8 ч»
 STALE_ALERT_ONLY: frozenset[OrderStatus] = frozenset(
@@ -143,6 +157,7 @@ CLIENT_VISIBLE_ACTIVE: frozenset[OrderStatus] = frozenset(
     {
         OrderStatus.AWAITING_REQUISITES,
         OrderStatus.AWAITING_PAYMENT,
+        OrderStatus.PAYMENT_TIMEOUT,
         OrderStatus.CHECKING_RECEIPT,
         OrderStatus.RECEIPT_REJECTED,
         OrderStatus.AWAITING_SUPPORT_REVIEW,
@@ -163,6 +178,7 @@ SUPPORT_QUEUES: dict[str, frozenset[OrderStatus]] = {
     "in_payment": frozenset(
         {
             OrderStatus.AWAITING_PAYMENT,
+            OrderStatus.PAYMENT_TIMEOUT,
             OrderStatus.CHECKING_RECEIPT,
         }
     ),
