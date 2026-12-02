@@ -248,7 +248,9 @@ def staff_card(
     )
     trusted = extra.get("video_required") is False
 
-    amount = f"💸 {fmt_rub(order.amount_rub)} ₽ → <b>{order.usdt_exact} USDT</b>"
+    amount = f"💸 {fmt_rub(order.amount_rub)} ₽ → <b>{order.payout_exact} USDT</b>"
+    if order.network_fee > 0:
+        amount += f" <i>({order.usdt_exact} − {order.network_fee:g} комиссия)</i>"
     if status not in NEW and status not in PAYOUT and status not in CLOSED:
         amount += f" · курс {order.rate:.2f}"
     lines = [
@@ -258,7 +260,18 @@ def staff_card(
         amount,
     ]
 
-    if status in NEW:
+    if status in NEW and extra.get("rate_pending"):
+        lines.append("📈 Курс: ⏸ <b>ждёт оператора</b> — авто-курс на паузе")
+        hints = []
+        if extra.get("rate_ceiling") is not None:
+            hints.append(f"рынок до {float(extra['rate_ceiling']):.2f}")
+        if extra.get("rate_floor") is not None:
+            hints.append(f"минимум {float(extra['rate_floor']):.2f}")
+        if extra.get("cryptocards") is not None:
+            hints.append(f"CC {float(extra['cryptocards']):.2f}")
+        if hints:
+            lines.append("   " + " · ".join(hints))
+    elif status in NEW:
         lines.append(_rate_line(order))
         lines += _margin_lines(order)
     elif status in PAYING | REVIEW and extra.get("margin_ok") is False:
@@ -291,6 +304,14 @@ def staff_card(
         if video:
             lines.append(video)
 
+    if extra.get("cc_order_id") and status not in NEW | PAYING:
+        lines.append(
+            f"🏦 CC #{extra['cc_order_id']} (акк. {escape(str(extra.get('cc_account') or '?'))}): "
+            f"доход {float(extra.get('cc_income') or 0):.3f} $ · {extra.get('cc_percent', '?')}%"
+        )
+    elif extra.get("cc_ambiguous") and status not in NEW | PAYING:
+        ids = ", ".join(f"#{i}" for i in extra["cc_ambiguous"][:4])
+        lines.append(f"🏦 CC: ⚠️ похожих заявок несколько ({ids}) — доход посчитан по 2%")
     if order.payout_txid:
         lines.append(f"🔗 Перевод: {txid_link(order.payout_txid)}")
     if order.cancel_reason and status in {OrderStatus.CANCELLED, OrderStatus.EXPIRED}:

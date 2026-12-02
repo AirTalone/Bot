@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from dataclasses import dataclass
 
 
@@ -107,9 +109,25 @@ class RateQuote:
     margin_ok: bool | None
     formula: str
     income_percent: float | None = None
+    # Формула «market»: курс на паузе (оператор ставит вручную) и ориентиры для него
+    paused: bool = False
+    pause_reason: str | None = None
+    ceiling: float | None = None  # не дороже рынка: Rapira + допуск (со скидкой)
+    floor: float | None = None  # минимум для MIN_NET_PROFIT_PERCENT чистыми
+    edge_percent: float | None = None  # доход CC, заложенный в расчёт
 
     def to_extra(self) -> dict:
+        market = {}
+        if self.formula.startswith("market"):
+            market = {
+                "rate_ceiling": self.ceiling,
+                "rate_floor": self.floor,
+                "cc_edge_used": self.edge_percent,
+            }
+            if self.paused:
+                market.update({"rate_pending": True, "rate_pause_reason": self.pause_reason})
         return {
+            **market,
             "income_percent": self.income_percent,
             "rapira": self.rapira,
             "cryptocards": self.cryptocards,
@@ -122,6 +140,101 @@ class RateQuote:
             "margin_ok": self.margin_ok,
             "quote_formula": self.formula,
         }
+
+
+def compute_market_quote(
+    *,
+    amount_rub: float,
+    rapira: float | None,
+    cryptocards: float | None,
+    fallback_rate: float,
+    cc_markup_rub: float = 0.63,
+    market_min_over_rub: float = 0.6,
+    market_max_over_rub: float = 1.2,
+    min_net_percent: float = 1.0,
+    edge_percent: float = 2.0,
+    teamlead_percent: float = 10.0,
+    fallback_markup_rub: float = 1.0,
+    tier_30k: float = 30_000.0,
+    tier_40k: float = 40_000.0,
+    discount_30k: float = 0.2,
+    discount_40k: float = 0.3,
+) -> RateQuote:
+    """
+    Формула «market» — курс от CC с двумя ограничителями:
+      основа          CC + CC_MARKUP_RUB
+      не дешевле      Rapira + MARKET_MIN_OVER_RUB   (CC упал — держим рынок)
+      не дороже       Rapira + MARKET_MAX_OVER_RUB   (CC вырос — не дороже рынка)
+      − скидка за сумму
+      не ниже 1% чистыми (после тимлида) при среднем фактическом доходе CC:
+        чистыми = курс × (1 + e × (1 − тимлид)) / CC − 1  ≥  MIN_NET_PROFIT_PERCENT
+      Нельзя выполнить «не дороже рынка» и «не ниже 1%» одновременно → пауза:
+      курс ставит оператор; в заявку пишется минимальный курс как временный.
+    Нет курса CC → запасной Rapira + MARKUP_RUB_DEFAULT (как раньше), без проверки прибыли.
+    """
+    discount = amount_discount_rub(
+        amount_rub, tier_30k=tier_30k, tier_40k=tier_40k,
+        discount_30k=discount_30k, discount_40k=discount_40k,
+    )
+    rp = rapira if rapira is not None and rapira > 0 else None
+    cc = cryptocards if cryptocards is not None and cryptocards > 0 else None
+    edge = max(0.0, float(edge_percent)) / 100
+    if cc is None:
+        if rp is not None:
+            suggested, used = rp + float(fallback_markup_rub) - discount, f"rapira+{fallback_markup_rub:g}"
+        else:
+            suggested, used = float(fallback_rate), "fallback"
+        return RateQuote(
+            rapira=rp, cryptocards=None, amount_rub=float(amount_rub),
+            markup_rub=float(fallback_markup_rub), amount_discount_rub=discount,
+            suggested_rate=round(suggested, 2), effective_cost=None, margin_percent=None,
+            min_margin_percent=float(min_net_percent), margin_ok=None, formula=used,
+            edge_percent=round(edge * 100, 3),
+        )
+
+    cost = cc / (1 + edge)  # себестоимость 1 USDT при этом доходе CC
+    net_factor = 1 + edge * (1 - float(teamlead_percent) / 100)
+    floor = cc * (1 + float(min_net_percent) / 100) / net_factor
+    base = cc + float(cc_markup_rub)
+    used = f"market:cc+{cc_markup_rub:g}"
+    ceiling = None
+    if rp is not None:
+        if base < rp + market_min_over_rub:
+            base, used = rp + market_min_over_rub, f"market:rapira+{market_min_over_rub:g}"
+        if base > rp + market_max_over_rub:
+            base, used = rp + market_max_over_rub, f"market:rapira+{market_max_over_rub:g}"
+        ceiling = round(rp + market_max_over_rub - discount, 2)
+    rate = base - discount
+    if discount > 0:
+        used += f"-{discount:g}"
+    floor_r = math.ceil(floor * 100) / 100  # минимум — вверх до копейки
+    paused = rate < floor - 1e-9
+    reason = None
+    if paused:
+        reason = (
+            f"CC {cc:.2f} слишком высоко к рынку (Rapira {rp:.2f}): "
+            f"не дороже рынка — {ceiling:.2f}, а для {min_net_percent:g}% прибыли нужно ≥ {floor_r:.2f}"
+            if rp is not None else f"для {min_net_percent:g}% прибыли нужно ≥ {floor_r:.2f}"
+        )
+        rate, used = floor_r, "market:pause"
+    suggested = round(rate, 2)
+    margin = margin_percent(suggested, cost)
+    min_margin = margin_percent(floor, cost)
+    return RateQuote(
+        rapira=rp, cryptocards=cc, amount_rub=float(amount_rub),
+        markup_rub=float(cc_markup_rub), amount_discount_rub=discount,
+        suggested_rate=suggested, effective_cost=round(cost, 4),
+        margin_percent=round(margin, 4), min_margin_percent=round(min_margin, 4),
+        margin_ok=not paused and margin >= min_margin - 1e-9, formula=used,
+        paused=paused, pause_reason=reason, ceiling=ceiling, floor=floor_r,
+        edge_percent=round(edge * 100, 3),
+    )
+
+
+def net_profit_percent(rate: float, cc: float, edge_percent: float, teamlead_percent: float) -> float:
+    """Чистая прибыль в % (после тимлида) при курсе клиенту rate."""
+    e = edge_percent / 100
+    return (rate * (1 + e * (1 - teamlead_percent / 100)) / cc - 1) * 100
 
 
 def compute_client_quote(

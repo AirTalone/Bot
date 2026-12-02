@@ -27,6 +27,7 @@ CCTOKEN_HELP = (
     "3. Скопируйте значения <b>token</b> и <b>ukey</b>\n"
     "4. Пришлите сюда одним сообщением:\n"
     "<code>/cctoken ТОКЕН UKEY</code>\n\n"
+    "Второй аккаунт CC: <code>/cctoken 2 ТОКЕН UKEY</code>\n"
     "Можно и в две строки (токен, потом ukey). Без ukey останется прежний.\n"
     "Сообщение с токеном бот сразу удалит."
 )
@@ -65,11 +66,16 @@ async def cmd_cctoken(
         return
 
     parts = (command.args or "").split()
+    # «/cctoken 2 ТОКЕН UKEY» — второй аккаунт CC; без номера — первый
+    account = "1"
+    if len(parts) > 1 and parts[0].isdigit() and len(parts[0]) <= 2:
+        account = str(int(parts[0]))
+        parts = parts[1:]
     token = parts[0]
     ukey = parts[1] if len(parts) > 1 else None
     wait = await message.answer("⏳ Проверяю токен в кабинете CryptoCards…")
-    saved, text = await rates.set_cc_credentials(token, ukey, by=user_id)
-    logger.info("CC token update by %s: saved=%s", user_id, saved)
+    saved, text = await rates.set_cc_credentials(token, ukey, by=user_id, account=account)
+    logger.info("CC token update by %s (account %s): saved=%s", user_id, account, saved)
     try:
         await wait.delete()
     except Exception:

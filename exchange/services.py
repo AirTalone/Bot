@@ -135,6 +135,8 @@ class OrderService:
         )
 
     async def _video_extra(self, client_tg_id: int, extra: dict) -> dict:
+        # Комиссия сети при выводе — фиксируем в заявке (клиент получает на неё меньше)
+        extra = {**extra, "network_fee_usdt": self.settings.network_fee_usdt}
         """
         Доверенным клиентам видео не нужно. Если клиенту уже разово прощали видео —
         помечаем заявку: клиент увидит предупреждение, что сейчас видео обязательно.
@@ -179,6 +181,15 @@ class OrderService:
             min_margin_percent=self.settings.min_margin_percent,
             min_margin_percent_40k=self.settings.min_margin_percent_40k,
         )
+        edge_used = extra.get("cc_edge_used")
+        if edge_used and cc_f:
+            # Заявка по формуле market: прибыль — при фактическом среднем доходе CC,
+            # минимум — курс для MIN_NET_PROFIT_PERCENT чистыми (rate_floor)
+            cost = cc_f / (1 + float(edge_used) / 100)
+            margin = (rate / cost - 1) * 100
+            min_m = extra.get("min_margin_percent", min_m)
+            floor = extra.get("rate_floor")
+            margin_ok = rate >= float(floor) - 1e-9 if floor else margin_ok
         extra.update(
             {
                 "effective_cost": round(cost, 4) if cost is not None else extra.get(
@@ -191,6 +202,8 @@ class OrderService:
                 "final_rate": rate,
             }
         )
+        # Курс поставил оператор — пауза по этой заявке снята, можно выдавать реквизиты
+        extra.pop("rate_pending", None)
         return await self.db.update_fields(
             order.id,
             rate=rate,

@@ -132,6 +132,26 @@ CREATE TABLE IF NOT EXISTS client_order_posts (
 
 -- Отпечатки чеков: тот же файл (sha256) или тот же номер операции
 -- в другой заявке = повтор чека (автопроверка RECEIPT_PROVIDER=local)
+-- Служебные отметки (например, за какой день уже отправлена сводка)
+CREATE TABLE IF NOT EXISTS app_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
+-- Наша заявка ↔ заявка CryptoCards (номер CC уникален)
+CREATE TABLE IF NOT EXISTS cc_links (
+    cc_id INTEGER PRIMARY KEY,
+    order_id INTEGER NOT NULL,
+    account TEXT,
+    linked_at TEXT NOT NULL
+);
+
+-- Какие заявки уже выгружены в Google Таблицу
+CREATE TABLE IF NOT EXISTS sheet_exports (
+    order_id INTEGER PRIMARY KEY,
+    exported_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS receipt_prints (
     kind TEXT NOT NULL,
     value TEXT NOT NULL,
@@ -685,6 +705,81 @@ class Database:
 
     async def release_order(self, order_id: int) -> None:
         await self.conn.execute("DELETE FROM order_owners WHERE order_id = ?", (order_id,))
+        await self.conn.commit()
+
+    # ----- Бухгалтерия -----
+
+    async def list_completed_between(self, start: datetime, end: datetime) -> list[Order]:
+        """Завершённые заявки, выплаченные в [start, end)."""
+        cursor = await self.conn.execute(
+            "SELECT * FROM orders WHERE status = ? AND payout_at >= ? AND payout_at < ? "
+            "ORDER BY payout_at ASC",
+            (OrderStatus.COMPLETED.value, iso(start), iso(end)),
+        )
+        return [_row_to_order(r) for r in await cursor.fetchall()]
+
+    async def count_cancelled_between(self, start: datetime, end: datetime) -> int:
+        cursor = await self.conn.execute(
+            "SELECT COUNT(*) FROM orders WHERE status IN (?, ?) AND updated_at >= ? AND updated_at < ?",
+            (OrderStatus.CANCELLED.value, OrderStatus.EXPIRED.value, iso(start), iso(end)),
+        )
+        row = await cursor.fetchone()
+        return int(row[0]) if row else 0
+
+    async def list_orders_for_cc_link(self, since: datetime) -> list[Order]:
+        """Оплаченные заявки (проверка / выплата / завершены) с реквизитами после since."""
+        statuses = [
+            OrderStatus.CHECKING_RECEIPT.value, OrderStatus.RECEIPT_REJECTED.value,
+            OrderStatus.AWAITING_SUPPORT_REVIEW.value, OrderStatus.AWAITING_PAYOUT.value,
+            OrderStatus.COMPLETED.value, OrderStatus.DISPUTED.value,
+        ]
+        marks = ",".join("?" * len(statuses))
+        cursor = await self.conn.execute(
+            f"SELECT * FROM orders WHERE status IN ({marks}) AND requisites_at >= ? "
+            "ORDER BY requisites_at ASC",
+            (*statuses, iso(since)),
+        )
+        return [_row_to_order(r) for r in await cursor.fetchall()]
+
+    async def linked_cc_ids(self) -> set[int]:
+        cursor = await self.conn.execute("SELECT cc_id FROM cc_links")
+        return {int(r[0]) for r in await cursor.fetchall()}
+
+    async def link_cc(self, cc_id: int, order_id: int, account: str | None) -> None:
+        await self.conn.execute(
+            "INSERT OR IGNORE INTO cc_links (cc_id, order_id, account, linked_at) VALUES (?, ?, ?, ?)",
+            (cc_id, order_id, account, iso(utcnow())),
+        )
+        await self.conn.commit()
+
+    async def get_meta(self, key: str) -> str | None:
+        cursor = await self.conn.execute("SELECT value FROM app_meta WHERE key = ?", (key,))
+        row = await cursor.fetchone()
+        return str(row[0]) if row else None
+
+    async def set_meta(self, key: str, value: str) -> None:
+        await self.conn.execute(
+            "INSERT INTO app_meta (key, value) VALUES (?, ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (key, value),
+        )
+        await self.conn.commit()
+
+    async def list_unexported_completed(self, limit: int = 200) -> list[Order]:
+        """Завершённые заявки, которых ещё нет в Google Таблице (старые — первыми)."""
+        cursor = await self.conn.execute(
+            "SELECT o.* FROM orders o LEFT JOIN sheet_exports e ON e.order_id = o.id "
+            "WHERE o.status = ? AND e.order_id IS NULL ORDER BY o.payout_at ASC LIMIT ?",
+            (OrderStatus.COMPLETED.value, limit),
+        )
+        return [_row_to_order(r) for r in await cursor.fetchall()]
+
+    async def mark_exported(self, order_ids: Iterable[int]) -> None:
+        now = iso(utcnow())
+        await self.conn.executemany(
+            "INSERT OR IGNORE INTO sheet_exports (order_id, exported_at) VALUES (?, ?)",
+            [(oid, now) for oid in order_ids],
+        )
         await self.conn.commit()
 
     async def owners_for(self, order_ids: Iterable[int]) -> dict[int, tuple[int, str]]:

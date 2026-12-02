@@ -52,6 +52,20 @@ class Settings:
     order_max_age_hours: float
     # Напоминание клиенту об оплате каждые N минут после реквизитов. 0 — выкл.
     payment_reminder_minutes: int
+    # Комиссия сети TRC-20 при выводе USDT — платит клиент (получает на столько меньше)
+    network_fee_usdt: float
+    # Доля тимлида — % от дохода площадки (CC_EDGE_PERCENT, 2% сверху от CryptoCards)
+    teamlead_percent: float
+    # Google Таблица бухгалтерии: ID таблицы и файл ключа сервисного аккаунта. Пусто — выкл.
+    gsheet_id: str
+    gsheet_credentials: str
+    # Формула RATE_FORMULA=market: CC + наценка, не дешевле/не дороже рынка, ≥ N% чистыми
+    cc_markup_rub: float
+    market_min_over_rub: float
+    market_max_over_rub: float
+    min_net_profit_percent: float
+    # Тихий режим: считать и писать в лог вторую формулу рядом с рабочей
+    rate_shadow: bool
     receipt_provider: str  # mock | http
     receipt_api_url: str
     receipt_api_key: str
@@ -156,6 +170,15 @@ def load_settings() -> Settings:
         payment_ttl_extended_minutes=int(os.getenv("PAYMENT_TTL_EXTENDED_MINUTES", "60")),
         order_max_age_hours=float(os.getenv("ORDER_MAX_AGE_HOURS", "8")),
         payment_reminder_minutes=int(os.getenv("PAYMENT_REMINDER_MINUTES", "10")),
+        network_fee_usdt=float(os.getenv("NETWORK_FEE_USDT", "1")),
+        teamlead_percent=float(os.getenv("TEAMLEAD_PERCENT", "10")),
+        gsheet_id=os.getenv("GSHEET_ID", "").strip(),
+        gsheet_credentials=os.getenv("GSHEET_CREDENTIALS", "data/google-sa.json").strip(),
+        cc_markup_rub=float(os.getenv("CC_MARKUP_RUB", "0.63")),
+        market_min_over_rub=float(os.getenv("MARKET_MIN_OVER_RUB", "0.6")),
+        market_max_over_rub=float(os.getenv("MARKET_MAX_OVER_RUB", "1.2")),
+        min_net_profit_percent=float(os.getenv("MIN_NET_PROFIT_PERCENT", "1")),
+        rate_shadow=os.getenv("RATE_SHADOW", "0").strip().lower() in {"1", "true", "yes", "on"},
         receipt_provider=os.getenv("RECEIPT_PROVIDER", "mock").strip().lower(),
         receipt_api_url=os.getenv("RECEIPT_API_URL", "").strip(),
         receipt_api_key=os.getenv("RECEIPT_API_KEY", "").strip(),

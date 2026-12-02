@@ -10,6 +10,7 @@ from exchange.handlers import (
     common,
     emoji_tools,
     fallback,
+    reports,
     staff,
     support,
     team,
@@ -46,6 +47,8 @@ def setup_routers(dp: Dispatcher) -> None:
     dp.include_router(emoji_tools.router)
     # /team (главный админ), /myid — тоже в любом состоянии диалога
     dp.include_router(team.router)
+    # /report — деньги за период (админы, личка)
+    dp.include_router(reports.router)
     # Ответы сотрудников из темы клиента → клиенту (группа-форум).
     # Пока сотрудник вводит что-то в теме, его сообщения идут дальше — в support/admin/wallet
     dp.include_router(client_chat.router)

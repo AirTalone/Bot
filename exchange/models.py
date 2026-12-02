@@ -71,6 +71,24 @@ class Order:
         return f"{self.amount_usdt:.4f}".rstrip("0").rstrip(".")
 
     @property
+    def network_fee(self) -> float:
+        """Комиссия сети, которую платит клиент (фиксируется в заявке при создании)."""
+        try:
+            return float((self.extra or {}).get("network_fee_usdt") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    @property
+    def payout_usdt(self) -> float:
+        """Сколько USDT отправить клиенту: по курсу минус комиссия сети."""
+        return max(0.0, round(self.amount_usdt - self.network_fee, 4))
+
+    @property
+    def payout_exact(self) -> str:
+        """Сумма к отправке без лишних нулей (админу — копировать)."""
+        return f"{self.payout_usdt:.4f}".rstrip("0").rstrip(".")
+
+    @property
     def has_usdt_address(self) -> bool:
         addr = (self.usdt_address or "").strip()
         if len(addr) < 20:

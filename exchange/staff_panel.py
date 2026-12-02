@@ -92,6 +92,35 @@ def topic_title(order: Order) -> str:
     return f"{icon} {order.public_id} · {fmt_rub(order.amount_rub)} ₽"[:128]
 
 
+def rate_pause_alert(order: Order) -> str:
+    """Заявка пришла, пока авто-курс на паузе: что происходит и какой курс ставить."""
+    extra = order.extra or {}
+
+    def num(key):
+        try:
+            return float(extra[key])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    cc, rp = num("cryptocards"), num("rapira")
+    ceiling, floor = num("rate_ceiling"), num("rate_floor")
+    lines = [
+        f"⏸ <b>{order.public_id}: курс нужно поставить вручную</b>",
+        "Авто-курс на паузе: CC слишком высоко относительно рынка.",
+    ]
+    if cc is not None and rp is not None:
+        lines.append(f"CC {cc:.2f} · Rapira {rp:.2f} · сумма {fmt_rub(order.amount_rub)} ₽")
+    hints = []
+    if ceiling is not None:
+        hints.append(f"не дороже рынка — до <b>{ceiling:.2f}</b>")
+    if floor is not None:
+        hints.append(f"для минимальной прибыли — от <b>{floor:.2f}</b>")
+    if hints:
+        lines.append("Ориентиры: " + " · ".join(hints))
+    lines.append("Поставьте курс кнопкой «📈 Поставить курс» в карточке ниже — клиент его увидит.")
+    return "\n".join(lines)
+
+
 def receipt_filename(order: Order) -> str:
     """Имя PDF в теме: EX-UXFB39_25000.pdf — сразу видно заявку и сумму."""
     return f"{order.public_id}_{fmt_rub_plain(order.amount_rub)}.pdf"
@@ -227,6 +256,10 @@ class StaffPanel:
                 f"{order.public_id}: заявка на {fmt_rub(order.amount_rub)} ₽ — "
                 f"{order.status_label}",
             )
+            if (order.extra or {}).get("rate_pending"):
+                alert = rate_pause_alert(order)
+                await self._post(chat_id, thread, alert)
+                await self.clients.log_event(order.client_tg_id, alert)
 
         # 1. Карточка. Нужно действие сотрудника (чек пришёл, выплата…) — карточку
         # с кнопками переносим вниз, под событие и чек (шаг 4); иначе правим на месте

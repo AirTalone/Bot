@@ -38,6 +38,15 @@ def _settings(**overrides) -> Settings:
         payment_ttl_extended_minutes=60,
         order_max_age_hours=8.0,
         payment_reminder_minutes=10,
+        network_fee_usdt=1.0,
+        teamlead_percent=10.0,
+        gsheet_id="",
+        gsheet_credentials="",
+        cc_markup_rub=0.63,
+        market_min_over_rub=0.6,
+        market_max_over_rub=1.2,
+        min_net_profit_percent=1.0,
+        rate_shadow=False,
         receipt_provider="mock",
         receipt_api_url="",
         receipt_api_key="",
@@ -3308,6 +3317,405 @@ class TeamTests(unittest.IsolatedAsyncioTestCase):
 
         await self._feed(42, text="/myid")
         self.assertIn("<code>42</code>", self._sent(42)[-1].text)
+
+class AccountingTests(unittest.IsolatedAsyncioTestCase):
+    """Бухгалтерия: деньги по заявке, итоги периода, ночная сводка, комиссия сети."""
+
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.settings = _settings(database_path=db_path)
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.orders = OrderService(
+            db=self.db, settings=self.settings, receipt_checker=MockReceiptChecker()
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.db.close()
+        self.tmp.cleanup()
+
+    def _order(self, **kw):
+        from datetime import datetime, timezone
+
+        from exchange.models import Order
+
+        now = datetime.now(timezone.utc)
+        base = dict(
+            id=1, public_id="EX-ACC001", client_tg_id=10, client_username="c",
+            amount_rub=35000.0, amount_usdt=399.63, rate=87.58, usdt_address="",
+            status=OrderStatus.COMPLETED, created_at=now, updated_at=now,
+            extra={"cryptocards": 87.16, "effective_cost": 87.16 / 1.02, "network_fee_usdt": 1.0},
+        )
+        base.update(kw)
+        return Order(**base)
+
+    def test_order_money(self) -> None:
+        from exchange.accounting import order_money
+
+        m = order_money(self._order(), teamlead_percent=10)
+        self.assertTrue(m.known)
+        # CC начислил 35000 / (87.16 / 1.02) ≈ 409.59 USDT
+        self.assertAlmostEqual(m.usdt_from_cc, 409.59, places=2)
+        # Доход площадки = 2% сверху от 35000 / 87.16 ≈ 8.03 USDT
+        self.assertAlmostEqual(m.platform_income, 8.03, places=2)
+        # Прибыль до тимлида: начислено − ушло клиенту и сети (399.63) ≈ 9.96
+        self.assertAlmostEqual(m.profit_before_teamlead, 9.96, places=2)
+        self.assertAlmostEqual(m.markup, 9.96 - 8.03, places=1)
+        # Тимлиду 10% от дохода площадки, не от всей прибыли
+        self.assertAlmostEqual(m.teamlead, 0.80, places=2)
+        self.assertAlmostEqual(m.net_profit, 9.16, places=2)
+        # Без курса CC — прибыль не считаем
+        self.assertFalse(order_money(self._order(extra={}), teamlead_percent=10).known)
+
+    def test_network_fee_paid_by_client(self) -> None:
+        o = self._order()
+        self.assertEqual(o.payout_usdt, 398.63)
+        self.assertEqual(o.payout_exact, "398.63")
+        # Старые заявки (до комиссии) — без изменений
+        self.assertEqual(self._order(extra={}).payout_usdt, 399.63)
+
+    def test_report_text(self) -> None:
+        from exchange.accounting import build_report, format_report
+
+        rep = build_report(
+            "Итоги", [self._order(), self._order(id=2, extra={})], 1, 10,
+            owners={1: (2, "@olya"), 2: (2, "@olya")},
+        )
+        self.assertEqual((rep.completed, rep.cancelled, rep.unknown), (2, 1, 1))
+        self.assertAlmostEqual(rep.sent_usdt, 398.63 + 399.63, places=2)
+        text = format_report(rep, 10)
+        self.assertIn("Чистая прибыль: 9.16 USDT", text)
+        self.assertIn("Тимлиду 10%", text)
+        self.assertIn("без курса CC", text)
+        self.assertIn("@olya — 2 · 70", text)
+
+    async def test_new_order_has_fee_and_daily_report_once(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        from exchange.accounting import daily_reports_tick
+
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        self.assertEqual(order.network_fee, 1.0)
+        self.assertAlmostEqual(order.payout_usdt, order.amount_usdt - 1, places=4)
+
+        # Заявка выплачена вчера в 15:00 МСК
+        now = datetime(2026, 12, 2, 6, 0, tzinfo=timezone.utc)  # 09:00 МСК
+        paid = now - timedelta(hours=18)
+        await self.db.update_fields(
+            order.id, status=OrderStatus.COMPLETED, payout_at=paid.isoformat(),
+            extra={**order.extra, "cryptocards": 87.16, "effective_cost": 87.16 / 1.02},
+        )
+        sent = []
+
+        async def send(text):
+            sent.append(text)
+
+        # 00:02 — ещё рано
+        early = datetime(2026, 12, 1, 21, 2, tzinfo=timezone.utc)
+        self.assertEqual(await daily_reports_tick(self.db, self.settings, send, early), [])
+        await daily_reports_tick(self.db, self.settings, send, now)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("Итоги за 01.12", sent[0])
+        self.assertIn("Заявок: <b>1</b> завершено", sent[0])
+        # Повторно в тот же день — не шлём (и после перезапуска бота тоже — отметка в БД)
+        await daily_reports_tick(self.db, self.settings, send, now + timedelta(hours=1))
+        self.assertEqual(len(sent), 1)
+        # 1-е число — сводка за вчера и за прошлый месяц
+        first = datetime(2027, 1, 1, 6, 0, tzinfo=timezone.utc)
+        await daily_reports_tick(self.db, self.settings, send, first)
+        self.assertEqual(len(sent), 3)
+        self.assertIn("декабрь 2026", sent[-1])
+
+class CcTransfersTests(unittest.IsolatedAsyncioTestCase):
+    """История заявок CC: фактический доход, поиск заявки, два аккаунта."""
+
+    # Формат ответа кабинета (POST /api/transfers/history, 02.12.2026)
+    PAGE = {
+        "hasNext": False,
+        "history": [
+            {"amount": 35000, "amount_in_cur": 404.15, "bank": None, "bank_id": 0, "bank_name": None,
+             "fee": 5.119, "id": 21499196, "label": None, "paid_at": "2026-12-02T07:05:00.000Z",
+             "system_id": 57, "wallet": "*4567"},
+            {"amount": 70000, "amount_in_cur": 805.547, "bank": None, "bank_id": 0, "bank_name": None,
+             "fee": 9.805, "id": 21498084, "label": None, "paid_at": "2026-12-01T20:16:34.000Z",
+             "system_id": 57, "wallet": "*9991"},
+        ],
+    }
+
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.settings = _settings(database_path=db_path)
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.orders = OrderService(db=self.db, settings=self.settings, receipt_checker=MockReceiptChecker())
+
+    async def asyncTearDown(self) -> None:
+        await self.db.close()
+        self.tmp.cleanup()
+
+    def test_parse_history(self) -> None:
+        from exchange.cc_transfers import history_url, parse_history
+        from exchange.rates.cryptocards import CcFetchError
+
+        items, has_next = parse_history(self.PAGE, account="2")
+        self.assertFalse(has_next)
+        t = items[0]
+        self.assertEqual((t.id, t.amount, t.usd, t.income, t.account), (21499196, 35000, 404.15, 5.119, "2"))
+        self.assertAlmostEqual(t.percent, 1.27, places=2)
+        self.assertEqual(t.paid_at.hour, 7)
+        self.assertEqual(history_url("https://cryptocards.ws/api/account"),
+                         "https://cryptocards.ws/api/transfers/history")
+        with self.assertRaises(CcFetchError):
+            parse_history({"error": "x"})
+
+    async def _paid_order(self, amount=35000, detail="+7 900 123-45-67", minutes_ago=30, client=10):
+        from datetime import datetime, timedelta, timezone
+
+        order = await self.orders.create_order(
+            client_tg_id=client, client_username="c", amount_rub=amount, usdt_address="",
+        )
+        order = await self.orders.assign_requisites(
+            order, support_tg_id=2, requisites=Requisites(bank="Т-Банк", detail=detail)
+        )
+        issued = datetime(2026, 12, 2, 7, 0, tzinfo=timezone.utc) - timedelta(minutes=minutes_ago - 30)
+        return await self.db.update_fields(
+            order.id, status=OrderStatus.AWAITING_SUPPORT_REVIEW, requisites_at=issued.isoformat(),
+        )
+
+    async def test_linker_finds_order_in_second_account(self) -> None:
+        from datetime import datetime, timezone
+
+        from exchange.accounting import order_money
+        from exchange.cc_transfers import CcLinker, parse_history
+
+        order = await self._paid_order()
+        calls = []
+
+        class Tracker:
+            api_url = "https://cryptocards.ws/api/account"
+
+            def account_credentials(self):
+                return [("1", "t1", "u1", "bot"), ("2", "t2", "u2", "bot")]
+
+        page = self.PAGE
+
+        async def fetcher(*, url, token, ukey, page: int, account, **kw):
+            calls.append((account, page))
+            if account == "1":
+                return [], False  # в первом аккаунте этой заявки нет
+            return parse_history(page_data, account)
+
+        page_data = page
+        linker = CcLinker(Tracker(), fetcher=fetcher)
+        now = datetime(2026, 12, 2, 7, 30, tzinfo=timezone.utc)
+        linked = await linker.run(self.db, now)
+        self.assertEqual(len(linked), 1)
+        self.assertIn(("1", 1), calls)  # смотрели оба аккаунта
+        order = await self.db.get_order_by_id(order.id)
+        self.assertEqual(order.extra["cc_order_id"], 21499196)
+        self.assertEqual(order.extra["cc_account"], "2")
+        self.assertEqual(order.extra["cc_percent"], 1.27)
+        # Бухгалтерия — по факту CC (1.27%), а не по 2%
+        m = order_money(order, 10)
+        self.assertTrue(m.actual)
+        self.assertAlmostEqual(m.platform_income, 5.119, places=3)
+        self.assertAlmostEqual(m.teamlead, 0.5119, places=4)
+        # Повторно не связываем, и не чаще раза в 5 минут
+        self.assertEqual(await linker.run(self.db, now), [])
+        self.assertEqual(await self.db.linked_cc_ids(), {21499196})
+
+    async def test_no_match_on_other_card_or_old_transfer(self) -> None:
+        from datetime import datetime, timezone
+
+        from exchange.cc_transfers import candidates, parse_history
+
+        items, _ = parse_history(self.PAGE)
+        other_card = await self._paid_order(detail="+7 900 000-11-22")
+        self.assertEqual(candidates(other_card, items, set()), [])
+        right = await self._paid_order(amount=35000, client=11)
+        self.assertEqual([t.id for t in candidates(right, items, set())], [21499196])
+        self.assertEqual(candidates(right, items, {21499196}), [])  # уже связана с другой
+        # Реквизиты выданы позже оплаты заявки CC на сутки — это не она
+        late = await self.db.update_fields(
+            right.id, requisites_at=datetime(2026, 12, 3, 9, 0, tzinfo=timezone.utc).isoformat()
+        )
+        self.assertEqual(candidates(late, items, set()), [])
+
+    async def test_rate_from_second_account_when_first_fails(self) -> None:
+        from datetime import datetime, timezone
+
+        from exchange.rates.cryptocards import AUTH, CcFetchError, CcRateTracker, CcStore
+
+        store = CcStore(Path(self.tmp.name) / "cc.json")
+        now = datetime(2026, 12, 2, 7, 0, tzinfo=timezone.utc)
+        store.save_credentials("token-one-aaaaaaaaaaaaaaaa", "u1", by=1, at=now, account="1")
+        store.save_credentials("token-two-bbbbbbbbbbbbbbbb", "u2", by=1, at=now, account="2")
+
+        async def fetcher(*, token, **kw):
+            if token.startswith("token-one"):
+                raise CcFetchError(AUTH, "токен не принят")
+            return 87.16
+
+        tracker = CcRateTracker(api_url="https://cryptocards.ws/api/account", store=store,
+                                fetcher=fetcher, clock=lambda: now)
+        status = await tracker.update()
+        self.assertEqual(status.rate, 87.16)
+        self.assertEqual(tracker.used_account, "2")
+        self.assertIn("токен не принят", tracker.account_errors["1"])
+        self.assertEqual(tracker.failures, 0)  # курс есть — тревоги нет
+        text = tracker.status_text()
+        self.assertIn("Аккаунт 1", text)
+        self.assertIn("Аккаунт 2", text)
+        self.assertNotIn("token-two-bbbbbbbbbbbbbbbb", text)  # токены замаскированы
+
+        # Старый формат файла (один токен в корне) — это аккаунт 1
+        legacy = CcStore(Path(self.tmp.name) / "legacy.json")
+        legacy.data = {"token": "old-token", "ukey": "old-ukey"}
+        self.assertEqual(legacy.token, "old-token")
+        self.assertEqual(list(legacy.accounts()), ["1"])
+
+class MarketRateTests(unittest.IsolatedAsyncioTestCase):
+    """RATE_FORMULA=market: CC + наценка, не дешевле/не дороже рынка, ≥ 1% чистыми, пауза."""
+
+    def _q(self, cc, rp, amount=20000, edge=1.4):
+        from exchange.rates.pricing import compute_market_quote
+
+        return compute_market_quote(
+            amount_rub=amount, rapira=rp, cryptocards=cc, fallback_rate=90, edge_percent=edge,
+        )
+
+    def test_scenarios(self) -> None:
+        from exchange.rates.pricing import net_profit_percent
+
+        # Обычный день: CC + 0.63, скидки за сумму
+        self.assertEqual(self._q(86.57, 86.32).suggested_rate, 87.20)
+        self.assertEqual(self._q(86.57, 86.32, 35000).suggested_rate, 87.00)
+        self.assertEqual(self._q(86.57, 86.32, 50000).suggested_rate, 86.90)
+        # CC подрос — не дороже рынка (Rapira + 1.2), прибыль ≥ 1%
+        q = self._q(87.30, 86.32)
+        self.assertEqual((q.suggested_rate, q.paused), (87.52, False))
+        self.assertGreaterEqual(net_profit_percent(q.suggested_rate, 87.30, 1.4, 10), 1.0)
+        # CC резко вырос — пауза, временно минимальный курс, ориентиры для оператора
+        q = self._q(88.50, 86.32)
+        self.assertTrue(q.paused)
+        self.assertEqual((q.ceiling, q.suggested_rate, q.floor), (87.52, 88.28, 88.28))
+        self.assertIn("CC 88.50", q.pause_reason)
+        extra = q.to_extra()
+        self.assertTrue(extra["rate_pending"])
+        self.assertEqual(extra["rate_floor"], 88.28)
+        # CC упал — держим рынок (Rapira + 0.6), прибыль выше
+        q = self._q(85.00, 86.32)
+        self.assertEqual(q.suggested_rate, 86.92)
+        self.assertGreater(net_profit_percent(86.92, 85.00, 1.4, 10), 3)
+        # Нет курса CC — запасной Rapira + 1, без проверки прибыли
+        q = self._q(None, 86.32)
+        self.assertEqual((q.suggested_rate, q.paused, q.margin_ok), (87.32, False, None))
+        # Чем меньше фактический доход CC, тем выше минимум
+        self.assertGreater(self._q(86.57, 86.32, edge=1.1).floor, self._q(86.57, 86.32, edge=2).floor)
+
+    async def test_order_during_pause(self) -> None:
+        from exchange.keyboards import staff_order_kb
+        from exchange.client_card import client_card
+        from exchange.rates import RateService
+        from exchange.rates.service import RateSnapshot
+        from exchange.staff_card import staff_card
+        from exchange.staff_panel import rate_pause_alert
+        from exchange.models import utcnow
+
+        tmp = tempfile.TemporaryDirectory()
+        db = Database(Path(tmp.name) / "t.db")
+        await db.connect()
+        try:
+            settings = _settings(database_path=Path(tmp.name) / "t.db", rate_mode="auto", rate_formula="market")
+            rates = RateService(settings)
+            rates.edge_percent = 1.4
+            rates._snapshot = RateSnapshot(
+                rapira=86.32, cryptocards=88.50, base=88.5, client=88.28, formula="market:pause",
+                mode="auto", updated_at=utcnow(), paused=True,
+            )
+            orders = OrderService(db=db, settings=settings, receipt_checker=MockReceiptChecker(), rates=rates)
+            order = await orders.create_order(
+                client_tg_id=10, client_username="c", amount_rub=20000, usdt_address="",
+            )
+            self.assertTrue(order.extra["rate_pending"])
+            # Клиент не видит временный курс; саппорт видит ориентиры и кнопку «Поставить курс»
+            self.assertIn("уточняет оператор", client_card(order))
+            self.assertNotIn("88.28", client_card(order))
+            self.assertIn("ждёт оператора", staff_card(order))
+            buttons = [b.callback_data for row in staff_order_kb(order).inline_keyboard for b in row]
+            self.assertEqual(buttons[0], f"support:rate:{order.id}")
+            self.assertNotIn(f"support:req:{order.id}", buttons)
+            alert = rate_pause_alert(order)
+            self.assertIn("до <b>87.52</b>", alert)
+            self.assertIn("от <b>88.28</b>", alert)
+            # Оператор ставит курс → пауза по заявке снята, можно выдавать реквизиты
+            order = await orders.set_client_rate(order, rate=87.9, support_tg_id=2)
+            self.assertNotIn("rate_pending", order.extra)
+            self.assertFalse(order.extra["margin_ok"])  # ниже минимума 1% — карточка предупредит
+            buttons = [b.callback_data for row in staff_order_kb(order).inline_keyboard for b in row]
+            self.assertIn(f"support:req:{order.id}", buttons)
+            self.assertIn("87.90", client_card(order))
+        finally:
+            await db.close()
+            tmp.cleanup()
+
+    async def test_pause_alerts_and_edge(self) -> None:
+        from exchange.cc_transfers import CcLinker, parse_history
+        from exchange.rates import RateService
+        from exchange.rates.service import RateSnapshot
+        from exchange.models import utcnow
+
+        settings = _settings(rate_mode="auto", rate_formula="market")
+        rates = RateService(settings)
+        alerts = []
+
+        async def on_alert(text):
+            alerts.append(text)
+
+        rates.on_alert = on_alert
+        snap = RateSnapshot(rapira=86.32, cryptocards=88.5, base=88.5, client=88.28,
+                            formula="market:pause", mode="auto", updated_at=utcnow(),
+                            paused=True, pause_reason="CC 88.50 слишком высоко")
+        await rates._pause_alert(False, snap)
+        await rates._pause_alert(True, snap)  # всё ещё пауза — без повтора
+        normal = RateSnapshot(rapira=86.32, cryptocards=86.57, base=86.57, client=87.2,
+                              formula="market:cc+0.63", mode="auto", updated_at=utcnow())
+        await rates._pause_alert(True, normal)
+        self.assertEqual(len(alerts), 2)
+        self.assertIn("на паузе", alerts[0])
+        self.assertIn("снова считается", alerts[1])
+
+        # Средний доход CC по истории — взвешенный по сумме
+        page = {"hasNext": False, "history": [
+            {"id": i, "amount": 35000, "amount_in_cur": 400.0, "fee": fee,
+             "paid_at": "2026-12-02T07:00:00Z", "wallet": "*1"}
+            for i, fee in enumerate([8.0, 4.0, 6.0, 6.0, 6.0])
+        ]}
+
+        class Tracker:
+            api_url = "https://cryptocards.ws/api/account"
+
+            def account_credentials(self):
+                return [("1", "t", "u", "bot")]
+
+        async def fetcher(**kw):
+            return parse_history(page, kw.get("account", "1"))
+
+        tmp = tempfile.TemporaryDirectory()
+        try:
+            from exchange.rates.cryptocards import CcStore
+
+            rates.cc.store = CcStore(Path(tmp.name) / "cc.json")
+            edge = await CcLinker(Tracker(), fetcher=fetcher, rates=rates).refresh_edge(force=True)
+            self.assertAlmostEqual(edge, 1.5, places=3)  # 30 / 2000
+            self.assertEqual(rates.cc_edge_used, 1.5)
+            self.assertEqual(rates.cc.store.data["avg_edge_percent"], 1.5)
+        finally:
+            tmp.cleanup()
 
 if __name__ == "__main__":
     unittest.main()

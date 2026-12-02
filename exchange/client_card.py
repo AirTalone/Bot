@@ -91,6 +91,15 @@ def _clean_reason(reason: str | None) -> str:
 CLIENT_CANCEL_REASON = "Отменена клиентом"
 
 
+def _fee_line(order: Order) -> str:
+    """«(399.63 − 1 USDT комиссия сети)» — откуда сумма к получению."""
+    if order.network_fee <= 0:
+        return ""
+    return (
+        f"<i>{fmt_usdt(order.amount_usdt)} − {order.network_fee:g} USDT комиссия сети</i>\n"
+    )
+
+
 def _wallet_line(order: Order) -> str:
     if order.has_usdt_address:
         return f"Кошелёк USDT: <code>{escape(order.usdt_address)}</code>"
@@ -344,11 +353,26 @@ def _card_minimal(order: Order) -> str:
     if order.status == OrderStatus.AWAITING_PAYMENT and order.requisites_detail:
         return _card_payment(order)
     icon, title = STATUS_VIEW[order.status]
+    if (order.extra or {}).get("rate_pending") and order.status == OrderStatus.AWAITING_REQUISITES:
+        # Авто-курс на паузе: курс и сумму в USDT покажем, когда их поставит оператор
+        parts = [
+            f"{icon} <b>{title}</b>\nЗаявка {order.public_id}",
+            "<blockquote>"
+            f"Отдаёте: <b>{fmt_rub(order.amount_rub)} ₽</b>\n"
+            "Курс: <b>уточняет оператор</b>"
+            "</blockquote>",
+            "Оператор назовёт курс и пришлёт реквизиты — обычно это несколько минут. "
+            "Если курс не подойдёт, заявку можно отменить.",
+        ]
+        if _show_wallet(order):
+            parts.insert(2, _wallet_line(order))
+        return "\n\n".join(parts)
     parts = [
         f"{icon} <b>{title}</b>\nЗаявка {order.public_id}",
         "<blockquote>"
         f"Отдаёте: <b>{fmt_rub(order.amount_rub)} ₽</b>\n"
-        f"Получаете: <b>{fmt_usdt(order.amount_usdt)} USDT</b>\n"
+        f"Получаете: <b>{fmt_usdt(order.payout_usdt)} USDT</b>\n"
+        + _fee_line(order) +
         f"Курс: {order.rate:.2f} ₽ за 1 USDT"
         "</blockquote>",
     ]
@@ -386,7 +410,7 @@ def _steps_list(order: Order) -> str:
 def _card_steps(order: Order) -> str:
     parts = [
         f"<b>Заявка {order.public_id}</b>",
-        f"<b>{fmt_rub(order.amount_rub)} ₽ → {fmt_usdt(order.amount_usdt)} USDT</b>\n"
+        f"<b>{fmt_rub(order.amount_rub)} ₽ → {fmt_usdt(order.payout_usdt)} USDT</b>\n"
         f"по курсу {order.rate:.2f} ₽",
     ]
     if order.status in {
@@ -431,7 +455,7 @@ def short_date(order: Order) -> str:
 
 
 def _exchange_line(order: Order) -> str:
-    return f"{fmt_rub(order.amount_rub)} ₽ → {fmt_usdt(order.amount_usdt)} USDT"
+    return f"{fmt_rub(order.amount_rub)} ₽ → {fmt_usdt(order.payout_usdt)} USDT"
 
 
 def client_orders_list(active: list[Order], history: list[Order]) -> str:

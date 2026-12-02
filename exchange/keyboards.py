@@ -332,7 +332,10 @@ def staff_order_kb(
         rows.append([_btn("✅ Принять без видео (разово)", f"staff:novideo_once:{oid}")])
 
     # 1. Главное действие этапа
-    if order.status == OrderStatus.AWAITING_REQUISITES:
+    if order.status == OrderStatus.AWAITING_REQUISITES and (order.extra or {}).get("rate_pending"):
+        # Авто-курс на паузе: сначала курс, реквизиты — после
+        rows.append([_btn("📈 Поставить курс", f"support:rate:{oid}")])
+    elif order.status == OrderStatus.AWAITING_REQUISITES:
         if (order.extra or {}).get("margin_ok") is False:
             label = "⚠️ Взять всё равно и выдать реквизиты"
         elif in_group and not taken:

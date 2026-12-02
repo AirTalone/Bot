@@ -288,6 +288,10 @@ async def cmd_stats(message: Message, settings: Settings, db: Database) -> None:
     # Обороты и доходы — только главный админ и админы
     if message.from_user is None or not settings.is_admin(message.from_user.id):
         return
+    if message.chat.type != "private":
+        # В рабочей группе сидят саппорты — обороты и доход показываем только в личке
+        await message.answer("Статистика — только в личке с ботом.")
+        return
     await message.answer(await build_stats_text(db), parse_mode="HTML")
 
 

@@ -53,6 +53,9 @@ def help_text(settings: Settings) -> str:
         "в этот чат.\n\n"
         "<b>Куда придут USDT?</b>\n"
         "На кошелёк USDT (сеть TRC-20), который вы укажете в заявке.\n\n"
+        "<b>Есть ли комиссия?</b>\n"
+        f"При выводе удерживается комиссия сети TRC-20 — {settings.network_fee_usdt:g} USDT. "
+        "Сумма к получению в заявке уже указана с её учётом.\n\n"
         "<b>Можно ли отменить заявку?</b>\n"
         "Да. Пока вы не отправили чек, заявку можно отменить кнопкой "
         "«Отменить заявку»."
@@ -176,13 +179,18 @@ async def cmd_rate(message: Message, settings: Settings, rates) -> None:
     if staff:
         text = staff_rate_text(rates, settings)
     else:
-        text = snap.client_summary_html(
+        text = (
+            "💱 <b>Курс USDT сейчас уточняется</b>\n"
+            "Рынок сильно двигается — курс по вашей заявке назовёт оператор.\n"
+            "Нажмите «Обменять RUB → USDT» и укажите сумму."
+        ) if snap.paused else snap.client_summary_html(
             min_amount_rub=settings.min_amount_rub,
             max_amount_rub=settings.max_amount_rub,
             discount_30k=settings.amount_discount_30k,
             discount_40k=settings.amount_discount_40k,
             tier_30k=settings.amount_tier_30k,
             tier_40k=settings.amount_tier_40k,
+            network_fee_usdt=settings.network_fee_usdt,
         )
 
     await message.answer(

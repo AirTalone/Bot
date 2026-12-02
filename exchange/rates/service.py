@@ -15,6 +15,7 @@ from exchange.rates.pricing import (
     RateQuote,
     combine_rates_legacy,
     compute_client_quote,
+    compute_market_quote,
     effective_cc_cost,
     margin_percent,
     round_usdt_amount,
@@ -45,6 +46,9 @@ class RateSnapshot:
     effective_cost: float | None = None
     expected_margin_percent: float | None = None
     errors: tuple[str, ...] = ()
+    # Формула market: авто-курс на паузе (CC слишком высоко к рынку) — курс ставит оператор
+    paused: bool = False
+    pause_reason: str | None = None
 
     def client_summary_html(
         self,
@@ -55,20 +59,48 @@ class RateSnapshot:
         discount_40k: float = 0.3,
         tier_30k: float = 30_000.0,
         tier_40k: float = 40_000.0,
+        network_fee_usdt: float = 0.0,
     ) -> str:
-        """Короткий курс для клиента."""
-        rate = f"{self.client:.2f}".rstrip("0").rstrip(".")
+        """
+        Курс для клиента: курс крупно, ниже — готовый курс для крупных сумм
+        (уже со скидкой, считать в уме не нужно), лимиты и время обновления.
+        """
         updated_at = self.updated_at
         if updated_at.tzinfo is None:
             updated_at = updated_at.replace(tzinfo=timezone.utc)
         updated = updated_at.astimezone(MOSCOW_TZ).strftime("%H:%M")
+
+        def rub(value: float) -> str:
+            return f"{value:,.0f}".replace(",", " ")
+
+        # Диапазоны сумм и курс в каждом. Скидка — на сумму СВЫШЕ порога
+        # (pricing.amount_discount_rub), поэтому следующий диапазон с порог+1 ₽.
+        steps = [(t, d) for t, d in ((tier_30k, discount_30k), (tier_40k, discount_40k))
+                 if d > 0 and min_amount_rub < t < max_amount_rub]
+        bounds = [min_amount_rub] + [t + 1 for t, _ in steps]
+        tops = [t for t, _ in steps] + [max_amount_rub]
+        rates = [self.client] + [self.client - d for _, d in steps]
+        icons = ["💵", "💰", "💎"]
+
+        blocks = []
+        for i, (low, high, rate) in enumerate(zip(bounds, tops, rates)):
+            blocks.append(
+                f"{icons[min(i, len(icons) - 1)]} {rub(low)} – {rub(high)} ₽\n"
+                f"<b>{rate:.2f} ₽</b> за 1 USDT"
+            )
+
+        title = f"💱 <b>Курс USDT — {self.client:.2f} ₽</b>\n<i>Обновлено в {updated} МСК</i>"
+        fee = (
+            f"\n\nℹ️ При выводе удерживается комиссия сети TRC-20 — {network_fee_usdt:g} USDT."
+            if network_fee_usdt > 0 else ""
+        )
+        if len(blocks) == 1:
+            return f"{title}\n\n<blockquote>{blocks[0]}</blockquote>{fee}"
         return (
-            f"<b>{rate}</b> ₽ / USDT\n\n"
-            f"от {min_amount_rub:,.0f} до {max_amount_rub:,.0f} ₽\n"
-            f"от {tier_30k:,.0f} ₽ → −{discount_30k:g}\n"
-            f"от {tier_40k:,.0f} ₽ → −{discount_40k:g}\n\n"
-            f"обновлено {updated}"
-        ).replace(",", " ")
+            f"{title}\n\n"
+            "🎁 <b>Чем больше сумма, тем выгоднее курс:</b>\n"
+            "<blockquote>" + "\n\n".join(blocks) + "</blockquote>" + fee
+        )
 
     def summary_html(self) -> str:
         """Подробности для саппорта/админа."""
@@ -127,6 +159,10 @@ class RateService:
         )
         # Оповещение админов (ставит bot.py): курс CC сломался / починился
         self.on_alert: Callable[[str], Awaitable[None]] | None = None
+        # Средний фактический доход CC, % (по истории заявок; None — CC_EDGE_PERCENT)
+        stored_edge = (self.cc.store.data or {}).get("avg_edge_percent")
+        self.edge_percent: float | None = float(stored_edge) if stored_edge else None
+        self._shadow_logged_at = None
         self._lock = asyncio.Lock()
         base = settings.usdt_rate_rub
         client = settings.effective_rate()
@@ -171,6 +207,8 @@ class RateService:
                 min_margin_percent=settings.min_margin_percent,
                 min_margin_percent_40k=settings.min_margin_percent_40k,
             )
+        if self._quote_formula() == "market":
+            return self._market_quote(amount_rub, snap.rapira, snap.cryptocards)
         return compute_client_quote(
             amount_rub=amount_rub,
             rapira=snap.rapira,
@@ -189,8 +227,32 @@ class RateService:
         )
 
     def _quote_formula(self) -> str:
-        """cc — курс от CC с вашим доходом; иначе — Rapira+markup."""
-        return "cc" if (self.settings.rate_formula or "").lower() == "cc" else "spread"
+        """market — CC + наценка с ограничителями; cc — от CC с доходом N%; иначе Rapira+markup."""
+        name = (self.settings.rate_formula or "").lower()
+        return name if name in {"cc", "market"} else "spread"
+
+    @property
+    def cc_edge_used(self) -> float:
+        """Доход CC для расчёта: средний фактический, иначе CC_EDGE_PERCENT."""
+        return self.edge_percent if self.edge_percent else self.settings.cc_edge_percent
+
+    def set_edge_percent(self, value: float) -> None:
+        """Средний фактический доход CC (из истории заявок) — сохраняем между перезапусками."""
+        self.edge_percent = round(float(value), 3)
+        self.cc.store.data["avg_edge_percent"] = self.edge_percent
+        self.cc.store._save()
+
+    def _market_quote(self, amount_rub: float, rapira, cryptocards):
+        s = self.settings
+        return compute_market_quote(
+            amount_rub=amount_rub, rapira=rapira, cryptocards=cryptocards,
+            fallback_rate=s.usdt_rate_rub, cc_markup_rub=s.cc_markup_rub,
+            market_min_over_rub=s.market_min_over_rub, market_max_over_rub=s.market_max_over_rub,
+            min_net_percent=s.min_net_profit_percent, edge_percent=self.cc_edge_used,
+            teamlead_percent=s.teamlead_percent, fallback_markup_rub=s.markup_rub_default,
+            tier_30k=s.amount_tier_30k, tier_40k=s.amount_tier_40k,
+            discount_30k=s.amount_discount_30k, discount_40k=s.amount_discount_40k,
+        )
 
     async def refresh(self) -> RateSnapshot:
         settings = self.settings
@@ -245,7 +307,16 @@ class RateService:
                 errors.append(f"CryptoCards: {cc_status.error}")
 
         formula_name = (settings.rate_formula or "cc").lower()
-        if formula_name in {"cc", "spread", "profit", "margin"}:
+        paused, pause_reason = False, None
+        if formula_name == "market":
+            quote = self._market_quote(0.0, rapira, cc_avg)
+            base = quote.cryptocards if quote.cryptocards is not None else (quote.rapira or quote.suggested_rate)
+            client = quote.suggested_rate
+            used_formula = quote.formula
+            effective_cost = quote.effective_cost
+            expected_margin = quote.margin_percent
+            paused, pause_reason = quote.paused, quote.pause_reason
+        elif formula_name in {"cc", "spread", "profit", "margin"}:
             # Если свежих котировок нет, но в снимке уже был рабочий client — не прыгаем на 90.
             fallback = (
                 prev.client
@@ -304,10 +375,15 @@ class RateService:
             effective_cost=effective_cost,
             expected_margin_percent=expected_margin,
             errors=tuple(errors),
+            paused=paused,
+            pause_reason=pause_reason,
         )
         async with self._lock:
+            was_paused = self._snapshot.paused
             self._snapshot = snap
         await self._send_cc_alert()
+        await self._pause_alert(was_paused, snap)
+        self._log_shadow(snap)
         logger.info(
             "Rates refreshed: rapira=%s cc=%s base=%.4f client=%.4f "
             "margin=%s formula=%s",
@@ -329,11 +405,65 @@ class RateService:
         except Exception:
             logger.exception("Не удалось отправить оповещение о курсе CC")
 
+    async def _pause_alert(self, was_paused: bool, snap: "RateSnapshot") -> None:
+        """Авто-курс встал на паузу / снова считается — сообщить в чат инфы."""
+        if was_paused == snap.paused or self.on_alert is None:
+            return
+        if snap.paused:
+            text = (
+                "⏸ <b>Авто-курс на паузе</b>\n"
+                f"{snap.pause_reason}\n"
+                "Новые заявки создаются, курс по каждой ставит оператор («📈 Поставить курс»)."
+            )
+        else:
+            text = (
+                "▶️ <b>Авто-курс снова считается</b>\n"
+                f"CC {snap.cryptocards or 0:.2f} · Rapira {snap.rapira or 0:.2f} → курс {snap.client:.2f}"
+            )
+        try:
+            await self.on_alert(text)
+        except Exception:
+            logger.exception("pause alert failed")
+
+    def _log_shadow(self, snap: "RateSnapshot") -> None:
+        """Тихий режим: раз в 10 минут писать в лог курс по второй формуле."""
+        if not self.settings.rate_shadow or snap.mode != "auto":
+            return
+        now = utcnow()
+        if self._shadow_logged_at and now - self._shadow_logged_at < timedelta(minutes=10):
+            return
+        self._shadow_logged_at = now
+        current = self._quote_formula()
+        lines = []
+        for amount in (20_000, 35_000, 50_000):
+            if current == "market":
+                other = compute_client_quote(
+                    amount_rub=amount, rapira=snap.rapira, cryptocards=snap.cryptocards,
+                    fallback_rate=self.settings.usdt_rate_rub,
+                    markup_rub=self.settings.markup_rub_default,
+                    cc_edge_percent=self.settings.cc_edge_percent,
+                    tier_30k=self.settings.amount_tier_30k, tier_40k=self.settings.amount_tier_40k,
+                    discount_30k=self.settings.amount_discount_30k,
+                    discount_40k=self.settings.amount_discount_40k,
+                    formula="cc", income_percent=self.settings.target_income_percent,
+                )
+            else:
+                other = self._market_quote(amount, snap.rapira, snap.cryptocards)
+            mine = self.quote_for_amount(amount)
+            lines.append(
+                f"{amount}: сейчас {mine.suggested_rate:.2f}, вторая {other.suggested_rate:.2f}"
+                + (" (ПАУЗА)" if other.paused else "")
+            )
+        logger.info(
+            "SHADOW CC=%s Rapira=%s edge=%.2f%%: %s", snap.cryptocards, snap.rapira,
+            self.cc_edge_used, " | ".join(lines),
+        )
+
     async def set_cc_credentials(
-        self, token: str, ukey: str | None, *, by: int | None
+        self, token: str, ukey: str | None, *, by: int | None, account: str = "1"
     ) -> tuple[bool, str]:
         """Новый токен CryptoCards из /cctoken: проверить, сохранить, пересчитать курс."""
-        saved, text = await self.cc.set_credentials(token, ukey, by=by)
+        saved, text = await self.cc.set_credentials(token, ukey, by=by, account=account)
         if saved:
             await self.refresh()
         return saved, text

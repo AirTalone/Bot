@@ -43,7 +43,8 @@ add_if_missing() {
 
 echo "==> обновляю ключи формулы в .env"
 upsert RATE_MODE auto
-upsert RATE_FORMULA cc
+# Формулу курса не перезаписываем: cc (старая) или market (CC + наценка, рынок, мин. прибыль)
+add_if_missing RATE_FORMULA cc
 add_if_missing TARGET_INCOME_PERCENT 1.25
 add_if_missing SUPPORT_CONTACT Georgina771
 # Темы в рабочей группе: client — тема на клиента (переписка + заявки), order — тема на заявку
@@ -53,6 +54,18 @@ add_if_missing INFO_CHAT_ID ""
 # Главный админ (/team) и его канал для изменений в команде и алертов
 add_if_missing OWNER_IDS ""
 add_if_missing OWNER_CHAT_ID ""
+# Комиссия сети (платит клиент), доля тимлида, Google Таблица бухгалтерии
+add_if_missing NETWORK_FEE_USDT 1
+add_if_missing TEAMLEAD_PERCENT 10
+add_if_missing GSHEET_ID ""
+add_if_missing GSHEET_CREDENTIALS data/google-sa.json
+# Формула market: CC + наценка; не дешевле / не дороже Rapira; минимум чистой прибыли
+add_if_missing CC_MARKUP_RUB 0.63
+add_if_missing MARKET_MIN_OVER_RUB 0.6
+add_if_missing MARKET_MAX_OVER_RUB 1.2
+add_if_missing MIN_NET_PROFIT_PERCENT 1
+# Тихий режим: вторая формула считается рядом и пишется в лог (сравнить перед включением)
+add_if_missing RATE_SHADOW 1
 upsert RATE_REFRESH_SEC 15
 # Автопроверка PDF-чеков: заглушку (mock) меняем на свою проверку; http/local не трогаем
 if ! grep -q "^RECEIPT_PROVIDER=" .env || grep -q "^RECEIPT_PROVIDER=mock" .env; then

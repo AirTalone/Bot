@@ -215,6 +215,7 @@ async def support_rate_finish(
         await state.clear()
         await message.answer("Заявка исчезла.")
         return
+    was_pending = bool((order.extra or {}).get("rate_pending"))
     try:
         order = await orders.set_client_rate(
             order, rate=rate, support_tg_id=message.from_user.id
@@ -228,9 +229,17 @@ async def support_rate_finish(
     income = f" · доход {float(margin):.2f}%" if margin is not None else ""
     await _done(
         message, panel, order,
-        f"✅ Курс по <b>{order.public_id}</b>: {order.rate:.2f} ₽{income}",
+        f"✅ Курс по <b>{order.public_id}</b>: {order.rate:.2f} ₽{income}"
+        + ("\nТеперь можно выдать реквизиты." if was_pending else ""),
     )
-    await _notify_client(bot, order, "📈 <b>Курс по заявке обновлён</b>\n\n")
+    if message.chat.type != "private":
+        # Ввод был в теме клиента — карточку с кнопками («Выдать реквизиты») вниз
+        await panel.sync(order, bump=True)
+    await _notify_client(
+        bot, order,
+        "💱 <b>Оператор назвал курс по вашей заявке</b>\n\n" if was_pending
+        else "📈 <b>Курс по заявке обновлён</b>\n\n",
+    )
 
 
 @router.callback_query(F.data.startswith("support:reject_margin:"))
@@ -270,6 +279,12 @@ async def support_req_start(
 ) -> None:
     order = await _load_for_action(callback, settings, db, panel)
     if order is None:
+        return
+    if (order.extra or {}).get("rate_pending"):
+        await callback.answer(
+            "Авто-курс на паузе: сначала поставьте курс кнопкой «📈 Поставить курс».",
+            show_alert=True,
+        )
         return
     warn = ""
     if (order.extra or {}).get("margin_ok") is False:

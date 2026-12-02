@@ -332,17 +332,34 @@ class CcStore:
             pass
         os.replace(tmp, self.path)
 
+    # Несколько аккаунтов CC: data["accounts"] = {"1": {token, ukey, updated_at, by}, "2": …}.
+    # Старый формат (token/ukey в корне) — это аккаунт «1».
+
+    def accounts(self) -> dict[str, dict[str, Any]]:
+        accounts = self.data.get("accounts")
+        result = {str(k): v for k, v in accounts.items() if isinstance(v, dict)} if isinstance(accounts, dict) else {}
+        if "1" not in result and self.data.get("token"):
+            result["1"] = {
+                "token": self.data.get("token"),
+                "ukey": self.data.get("ukey"),
+                "updated_at": self.data.get("credentials_updated_at"),
+            }
+        return dict(sorted(result.items(), key=lambda kv: (len(kv[0]), kv[0])))
+
+    def account(self, name: str = "1") -> dict[str, Any]:
+        return self.accounts().get(str(name), {})
+
     @property
     def token(self) -> str:
-        return str(self.data.get("token") or "")
+        return str(self.account("1").get("token") or "")
 
     @property
     def ukey(self) -> str:
-        return str(self.data.get("ukey") or "")
+        return str(self.account("1").get("ukey") or "")
 
     @property
     def credentials_updated_at(self) -> datetime | None:
-        return _parse_dt(self.data.get("credentials_updated_at"))
+        return _parse_dt(self.account("1").get("updated_at"))
 
     @property
     def last_rate(self) -> float | None:
@@ -352,12 +369,25 @@ class CcStore:
     def last_rate_at(self) -> datetime | None:
         return _parse_dt(self.data.get("last_rate_at"))
 
-    def save_credentials(self, token: str, ukey: str, *, by: int | None, at: datetime) -> None:
-        self.data["token"] = token
-        self.data["ukey"] = ukey
-        self.data["credentials_updated_at"] = at.isoformat()
-        self.data["credentials_updated_by"] = by
+    def save_credentials(
+        self, token: str, ukey: str, *, by: int | None, at: datetime, account: str = "1"
+    ) -> None:
+        accounts = self.accounts()
+        accounts[str(account)] = {"token": token, "ukey": ukey, "updated_at": at.isoformat(), "by": by}
+        self.data["accounts"] = accounts
+        for legacy in ("token", "ukey", "credentials_updated_at", "credentials_updated_by"):
+            self.data.pop(legacy, None)
         self._save()
+
+    def remove_account(self, account: str) -> bool:
+        accounts = self.accounts()
+        if accounts.pop(str(account), None) is None:
+            return False
+        self.data["accounts"] = accounts
+        for legacy in ("token", "ukey", "credentials_updated_at", "credentials_updated_by"):
+            self.data.pop(legacy, None)
+        self._save()
+        return True
 
     def save_rate(self, rate: float, at: datetime) -> None:
         self.data["last_rate"] = rate
@@ -446,16 +476,33 @@ class CcRateTracker:
         self.error_kind: str | None = None
         self._last_alert_at: datetime | None = None
         self._alert: str | None = None
+        # Аккаунты CC: с какого взят курс и последняя ошибка каждого
+        self.used_account: str | None = None
+        self.account_errors: dict[str, str | None] = {}
 
     # -- токен
 
+    def account_credentials(self) -> list[tuple[str, str, str, str]]:
+        """
+        [(аккаунт, token, ukey, источник)] по порядку: 1, 2, … Токены из /cctoken
+        важнее .env; токен из .env — это аккаунт «1», если через бота его не задали.
+        """
+        result = [
+            (name, str(acc.get("token") or ""), str(acc.get("ukey") or ""), "bot")
+            for name, acc in self.store.accounts().items()
+            if acc.get("token")
+        ]
+        if self.env_token and not any(name == "1" for name, *_ in result):
+            result.insert(0, ("1", self.env_token, self.env_ukey, "env"))
+        return result
+
     def credentials(self) -> tuple[str, str, str]:
-        """(token, ukey, источник). Токен из /cctoken важнее, чем из .env."""
-        if self.store.token:
-            return self.store.token, self.store.ukey, "bot"
-        if self.env_token:
-            return self.env_token, self.env_ukey, "env"
-        return "", "", "none"
+        """(token, ukey, источник) первого аккаунта — для совместимости."""
+        accounts = self.account_credentials()
+        if not accounts:
+            return "", "", "none"
+        _name, token, ukey, source = accounts[0]
+        return token, ukey, source
 
     async def _fetch(self, token: str, ukey: str) -> float:
         return await self.fetcher(
@@ -469,7 +516,7 @@ class CcRateTracker:
         )
 
     async def set_credentials(
-        self, token: str, ukey: str | None, *, by: int | None
+        self, token: str, ukey: str | None, *, by: int | None, account: str = "1"
     ) -> tuple[bool, str]:
         """
         Проверяет новый токен запросом в кабинет и сохраняет, только если он работает.
@@ -478,7 +525,7 @@ class CcRateTracker:
         """
         token = normalize_secret(token, prefix="token")
         if ukey is None:
-            ukey = self.credentials()[1]
+            ukey = str(self.store.account(account).get("ukey") or "")
         ukey = normalize_secret(ukey, prefix="ukey")
         if not token:
             return False, "Пустой токен."
@@ -487,16 +534,20 @@ class CcRateTracker:
         except CcFetchError as exc:
             if exc.kind == NETWORK:
                 # Кабинет недоступен — проверить нельзя, но токен сохраним
-                self.store.save_credentials(token, ukey, by=by, at=self.clock())
+                self.store.save_credentials(token, ukey, by=by, at=self.clock(), account=account)
                 return True, (
                     "⚠️ Токен сохранён, но проверить не удалось: "
                     f"{exc}. Бот попробует снова при следующем обновлении курса."
                 )
             return False, f"❌ Токен не сохранён: {exc}"
         now = self.clock()
-        self.store.save_credentials(token, ukey, by=by, at=now)
+        self.store.save_credentials(token, ukey, by=by, at=now, account=account)
+        self.account_errors[account] = None
         self._accept(rate, now)
-        return True, f"✅ Токен работает и сохранён. Курс CC: <b>{rate:.2f}</b>"
+        return True, (
+            f"✅ Токен аккаунта CC <b>{account}</b> работает и сохранён. "
+            f"Курс CC: <b>{rate:.2f}</b>"
+        )
 
     # -- обновление курса
 
@@ -548,11 +599,8 @@ class CcRateTracker:
 
     async def update(self) -> CcStatus:
         now = self.clock()
-        token, ukey, _source = self.credentials()
         try:
-            if not token:
-                raise CcFetchError(CONFIG, "токен не задан — пришлите /cctoken")
-            rate = await self._fetch(token, ukey)
+            rate = await self._fetch_any(now)
             self._check_jump(rate, now)
         except CcFetchError as exc:
             self._fail(exc.kind, str(exc), now)
@@ -562,6 +610,27 @@ class CcRateTracker:
         else:
             self._accept(rate, now)
         return self.status()
+
+    async def _fetch_any(self, now: datetime) -> float:
+        """Курс с первого аккаунта, который ответил; ошибка — только если не ответил ни один."""
+        accounts = self.account_credentials()
+        if not accounts:
+            raise CcFetchError(CONFIG, "токен не задан — пришлите /cctoken")
+        errors: list[CcFetchError] = []
+        for name, token, ukey, _source in accounts:
+            try:
+                rate = await self._fetch(token, ukey)
+            except CcFetchError as exc:
+                self.account_errors[name] = str(exc)
+                errors.append(exc)
+                continue
+            self.account_errors[name] = None
+            self.used_account = name
+            return rate
+        if len(errors) == 1:
+            raise errors[0]
+        detail = "; ".join(f"аккаунт {n}: {e}" for (n, *_), e in zip(accounts, errors))
+        raise CcFetchError(errors[-1].kind, detail[:300])
 
     def _fail(self, kind: str, message: str, now: datetime) -> None:
         self.failures += 1
@@ -654,21 +723,30 @@ class CcRateTracker:
             lines.append(f"Последняя ошибка ({st.failures} подряд): {_escape(st.error)}")
         else:
             lines.append("Последний запрос: ✅ без ошибок")
+        accounts = self.account_credentials()
         lines.append("")
-        lines.append(f"Токен: {source_label}")
-        if token:
-            lines.append(f"token: <code>{_escape(mask_secret(token))}</code>")
-            lines.append(f"ukey: <code>{_escape(mask_secret(ukey))}</code>")
-        if source == "bot" and self.store.credentials_updated_at:
+        if not accounts:
+            lines.append(f"Токен: {source_label}")
+        for name, acc_token, acc_ukey, acc_source in accounts:
+            err = self.account_errors.get(name)
+            mark = "⚠️ " + _escape(err) if err else ("✅ курс отсюда" if self.used_account == name else "✅")
+            origin = "из .env" if acc_source == "env" else "через /cctoken"
+            lines.append(f"<b>Аккаунт {name}</b> ({origin}): {mark}")
             lines.append(
-                "Обновлён: "
-                + self.store.credentials_updated_at.astimezone(MOSCOW_TZ).strftime(
-                    "%d.%m %H:%M МСК"
-                )
+                f"token <code>{_escape(mask_secret(acc_token))}</code> · "
+                f"ukey <code>{_escape(mask_secret(acc_ukey))}</code>"
             )
-        lines.append(f"Курс старше {int(self.max_age.total_seconds() // 60)} мин не используется")
+            updated = _parse_dt(self.store.account(name).get("updated_at"))
+            if acc_source == "bot" and updated:
+                lines.append("обновлён " + updated.astimezone(MOSCOW_TZ).strftime("%d.%m %H:%M МСК"))
         lines.append("")
-        lines.append("Новый токен: <code>/cctoken ТОКЕН UKEY</code>")
+        lines.append(f"Курс старше {int(self.max_age.total_seconds() // 60)} мин не используется")
+        lines.append("Курс берётся с первого аккаунта, который отвечает.")
+        lines.append("")
+        lines.append(
+            "Новый токен: <code>/cctoken ТОКЕН UKEY</code> (аккаунт 1)\n"
+            "Второй аккаунт: <code>/cctoken 2 ТОКЕН UKEY</code>"
+        )
         return "\n".join(lines)
 
 

@@ -33,6 +33,9 @@ from exchange.payment_reminders import send_payment_reminders
 from exchange.payment_timer import setup_payment_timer
 from exchange.receipt import build_receipt_checker
 from exchange.receipt.factory import set_alert_handler
+from exchange.accounting import daily_reports_tick
+from exchange.cc_transfers import CcLinker
+from exchange.gsheet import SheetExporter, sync_orders
 from exchange.notify import Notifier
 from exchange.premium_emoji import setup_premium_emoji
 from exchange.team import TEAM
@@ -75,6 +78,9 @@ async def expire_loop(
     bot: Bot,
     db: Database,
     send_info: Callable[[str], Awaitable[None]],
+    send_owner: Callable[[str], Awaitable[None]] | None = None,
+    sheet: SheetExporter | None = None,
+    cc_linker: CcLinker | None = None,
     interval_sec: int = 60,
 ) -> None:
     hours = orders.settings.order_max_age_hours
@@ -106,6 +112,28 @@ async def expire_loop(
                 )
         except Exception:
             logger.exception("expire_loop: stale orders error")
+
+        # 4. Бухгалтерия: в 00:05 МСК сводка за вчера (1-го — и за месяц) главному админу
+        if send_owner is not None:
+            try:
+                await daily_reports_tick(db, orders.settings, send_owner, exporter=sheet)
+            except Exception:
+                logger.exception("expire_loop: daily report error")
+        # 5. Фактический доход CC: связать оплаченные заявки с заявками в кабинете CC
+        if cc_linker is not None:
+            try:
+                for order, transfer in await cc_linker.run(db):
+                    logger.info("%s ↔ CC #%s (аккаунт %s): доход %.3f $ (%.2f%%)",
+                                order.public_id, transfer.id, transfer.account,
+                                transfer.income, transfer.percent)
+            except Exception:
+                logger.exception("expire_loop: CC history error")
+        # 6. Google Таблица: дописать новые завершённые заявки
+        if sheet is not None and sheet.enabled:
+            try:
+                await sync_orders(sheet, db, orders.settings)
+            except Exception:
+                logger.exception("expire_loop: google sheet sync error")
         await asyncio.sleep(interval_sec)
 
 
@@ -211,7 +239,17 @@ async def main() -> None:
     )
     await bot.set_chat_menu_button(menu_button=MenuButtonCommands())
 
-    expire_task = asyncio.create_task(expire_loop(order_service, bot, db, send_info))
+    # Бухгалтерия в Google Таблицу (GSHEET_ID + ключ сервисного аккаунта)
+    sheet = SheetExporter(settings.gsheet_id, settings.gsheet_credentials)
+    if settings.gsheet_id and not sheet.enabled:
+        logger.warning("GSHEET_ID задан, но нет файла ключа %s — таблица не обновляется",
+                       settings.gsheet_credentials)
+    expire_task = asyncio.create_task(
+        expire_loop(
+            order_service, bot, db, send_info, send_owner=notifier.owner, sheet=sheet,
+            cc_linker=CcLinker(rate_service.cc, rates=rate_service),
+        )
+    )
     rates_task = asyncio.create_task(
         rates_loop(rate_service, settings.rate_refresh_sec)
     )

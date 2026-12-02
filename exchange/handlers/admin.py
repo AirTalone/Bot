@@ -93,7 +93,10 @@ async def admin_payout_start(
         bot,
         new_state=AdminPayout.waiting_txid,
         data={"payout_order_id": order.id},
-        text=f"💸 <b>{order.public_id}</b> · <code>{order.usdt_exact}</code> USDT\n"
+        text=f"💸 <b>{order.public_id}</b> · отправить <code>{order.payout_exact}</code> USDT\n"
+        + (f"<i>{order.usdt_exact} − {order.network_fee:g} USDT комиссия сети (платит клиент)</i>\n"
+           if order.network_fee > 0 else "")
+        +
         f"Отправьте на <code>{escape(order.usdt_address)}</code>\n"
         "и пришлите хеш транзакции или ссылку на неё в Tronscan:",
     )

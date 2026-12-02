@@ -205,12 +205,29 @@ async def process_amount(
         discount_note = (
             f"\n🎁 Выгода от суммы: курс лучше на {quote.amount_discount_rub:g} ₽"
         )
+    if quote.paused:
+        # Авто-курс на паузе: заявку принимаем, курс назовёт оператор
+        await message.answer(
+            "🔄 <b>Ваш обмен</b>\n"
+            f"<blockquote>📤 Отдаёте: <b>{fmt_rub(amount)} ₽</b>\n"
+            "💱 Курс: <b>уточнит оператор</b> — пришлём его перед оплатой</blockquote>\n"
+            "👛 <b>Следующий шаг: адрес кошелька</b>\n\n"
+            "Отправьте сообщением адрес <b>USDT TRC-20</b> (начинается с буквы <code>T</code>) "
+            "или нажмите <b>«Указать позже»</b>.",
+            parse_mode="HTML",
+            reply_markup=client_skip_address_kb(),
+        )
+        return
     # Сводка — в цитате (информация), ниже отдельным блоком — что сделать сейчас
     await message.answer(
         "🔄 <b>Ваш обмен</b>\n"
         "<blockquote>"
         f"📤 Отдаёте: <b>{fmt_rub(amount)} ₽</b>\n"
-        f"📥 Получаете: <b>≈ {fmt_usdt(usdt)} USDT</b>\n"
+        f"📥 Получаете: <b>≈ {fmt_usdt(max(0.0, usdt - settings.network_fee_usdt))} USDT</b>\n"
+        + (
+            f"<i>   {fmt_usdt(usdt)} USDT − {settings.network_fee_usdt:g} USDT комиссия сети</i>\n"
+            if settings.network_fee_usdt > 0 else ""
+        ) +
         f"💱 Курс: <b>{quote.suggested_rate:.2f} ₽</b> за 1 USDT"
         f"{discount_note}"
         "</blockquote>\n"
