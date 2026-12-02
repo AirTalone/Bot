@@ -163,12 +163,26 @@ def candidates(order, transfers: list[CcTransfer], taken: set[int]) -> list[CcTr
 class CcLinker:
     """Раз в LINK_EVERY: читает историю всех аккаунтов CC и связывает наши заявки."""
 
-    def __init__(self, tracker, fetcher: HistoryFetcher | None = None, rates=None) -> None:
+    def __init__(
+        self, tracker, fetcher: HistoryFetcher | None = None, rates=None,
+        accounts: tuple[str, ...] = (),
+    ) -> None:
         self.tracker = tracker
+        # Из каких аккаунтов CC читать историю (CC_HISTORY_ACCOUNTS); пусто — из всех.
+        # Аккаунт «только для курса» сюда не входит.
+        self.accounts = tuple(str(a) for a in accounts)
         self.fetcher = fetcher or fetch_history_page
         self.rates = rates  # RateService: сюда — средний доход CC для расчёта курса
         self._last_run: datetime | None = None
         self._edge_at: datetime | None = None
+
+    def history_accounts(self) -> list[tuple[str, str, str, str]]:
+        """Аккаунты для истории — в порядке CC_HISTORY_ACCOUNTS (первый — основной)."""
+        creds = self.tracker.account_credentials()
+        if not self.accounts:
+            return creds
+        by_name = {c[0]: c for c in creds}
+        return [by_name[a] for a in self.accounts if a in by_name]
 
     async def refresh_edge(self, now: datetime | None = None, *, force: bool = False) -> float | None:
         """
@@ -181,7 +195,7 @@ class CcLinker:
         self._edge_at = now
         url = history_url(self.tracker.api_url)
         sample: list[CcTransfer] = []
-        for name, token, ukey, _src in self.tracker.account_credentials():
+        for name, token, ukey, _src in self.history_accounts():
             try:
                 items, _ = await self.fetcher(url=url, token=token, ukey=ukey, page=1, account=name)
             except CcFetchError as exc:
@@ -202,7 +216,7 @@ class CcLinker:
     async def _history(self, since: datetime) -> list[CcTransfer]:
         url = history_url(self.tracker.api_url)
         transfers: list[CcTransfer] = []
-        for name, token, ukey, _src in self.tracker.account_credentials():
+        for name, token, ukey, _src in self.history_accounts():
             for page in range(1, MAX_PAGES + 1):
                 try:
                     items, has_next = await self.fetcher(
@@ -231,7 +245,7 @@ class CcLinker:
             o for o in await db.list_orders_for_cc_link(now - LOOK_BACK)
             if not (o.extra or {}).get("cc_order_id") and o.requisites_at
         ]
-        if not pending or not self.tracker.account_credentials():
+        if not pending or not self.history_accounts():
             return []
         since = min(o.requisites_at for o in pending) + PAID_FROM
         transfers = await self._history(since)

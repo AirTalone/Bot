@@ -247,7 +247,9 @@ async def main() -> None:
     expire_task = asyncio.create_task(
         expire_loop(
             order_service, bot, db, send_info, send_owner=notifier.owner, sheet=sheet,
-            cc_linker=CcLinker(rate_service.cc, rates=rate_service),
+            cc_linker=CcLinker(
+                rate_service.cc, rates=rate_service, accounts=settings.cc_history_accounts
+            ),
         )
     )
     rates_task = asyncio.create_task(

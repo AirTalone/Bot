@@ -93,4 +93,10 @@ async def cmd_cc(message: Message, settings: Settings, rates) -> None:
     if user_id is None or not settings.is_admin(user_id):
         await message.answer("Нет доступа.")
         return
-    await message.answer(rates.cc.status_text(), parse_mode="HTML")
+    history = ", ".join(settings.cc_history_accounts) or "все аккаунты"
+    await message.answer(
+        rates.cc.status_text()
+        + f"\n\n📜 История заявок (фактический доход): {history}"
+        + "\nКурс: аккаунт 1, если не отвечает — следующий.",
+        parse_mode="HTML",
+    )

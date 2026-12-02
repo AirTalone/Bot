@@ -66,6 +66,9 @@ class Settings:
     min_net_profit_percent: float
     # Тихий режим: считать и писать в лог вторую формулу рядом с рабочей
     rate_shadow: bool
+    # Аккаунты CC, из которых читать историю заявок (фактический доход); пусто — все.
+    # Аккаунт только для курса сюда не пишут. Курс — с первого живого аккаунта (1, 2, …)
+    cc_history_accounts: tuple[str, ...]
     receipt_provider: str  # mock | http
     receipt_api_url: str
     receipt_api_key: str
@@ -179,6 +182,9 @@ def load_settings() -> Settings:
         market_max_over_rub=float(os.getenv("MARKET_MAX_OVER_RUB", "1.2")),
         min_net_profit_percent=float(os.getenv("MIN_NET_PROFIT_PERCENT", "1")),
         rate_shadow=os.getenv("RATE_SHADOW", "0").strip().lower() in {"1", "true", "yes", "on"},
+        cc_history_accounts=tuple(
+            a.strip() for a in os.getenv("CC_HISTORY_ACCOUNTS", "").split(",") if a.strip()
+        ),
         receipt_provider=os.getenv("RECEIPT_PROVIDER", "mock").strip().lower(),
         receipt_api_url=os.getenv("RECEIPT_API_URL", "").strip(),
         receipt_api_key=os.getenv("RECEIPT_API_KEY", "").strip(),

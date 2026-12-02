@@ -66,6 +66,8 @@ add_if_missing MARKET_MAX_OVER_RUB 1.2
 add_if_missing MIN_NET_PROFIT_PERCENT 1
 # Тихий режим: вторая формула считается рядом и пишется в лог (сравнить перед включением)
 add_if_missing RATE_SHADOW 1
+# История заявок CC (фактический доход) — только рабочий аккаунт 2; аккаунт 1 — только курс
+add_if_missing CC_HISTORY_ACCOUNTS 2
 upsert RATE_REFRESH_SEC 15
 # Автопроверка PDF-чеков: заглушку (mock) меняем на свою проверку; http/local не трогаем
 if ! grep -q "^RECEIPT_PROVIDER=" .env || grep -q "^RECEIPT_PROVIDER=mock" .env; then

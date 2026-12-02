@@ -47,6 +47,7 @@ def _settings(**overrides) -> Settings:
         market_max_over_rub=1.2,
         min_net_profit_percent=1.0,
         rate_shadow=False,
+        cc_history_accounts=(),
         receipt_provider="mock",
         receipt_api_url="",
         receipt_api_key="",
@@ -3527,6 +3528,35 @@ class CcTransfersTests(unittest.IsolatedAsyncioTestCase):
         # Повторно не связываем, и не чаще раза в 5 минут
         self.assertEqual(await linker.run(self.db, now), [])
         self.assertEqual(await self.db.linked_cc_ids(), {21499196})
+
+    async def test_history_only_from_work_account(self) -> None:
+        from datetime import datetime, timezone
+
+        from exchange.cc_transfers import CcLinker, parse_history
+
+        await self._paid_order()
+        calls = []
+
+        class Tracker:
+            api_url = "https://cryptocards.ws/api/account"
+
+            def account_credentials(self):
+                return [("1", "t1", "u1", "bot"), ("2", "t2", "u2", "bot")]
+
+        page = self.PAGE
+
+        async def fetcher(*, account, page: int, **kw):
+            calls.append(account)
+            return parse_history(page_data, account)
+
+        page_data = page
+        # CC_HISTORY_ACCOUNTS=2: аккаунт 1 — только курс, его историю не трогаем
+        linker = CcLinker(Tracker(), fetcher=fetcher, accounts=("2",))
+        self.assertEqual([a[0] for a in linker.history_accounts()], ["2"])
+        linked = await linker.run(self.db, datetime(2026, 12, 2, 7, 30, tzinfo=timezone.utc))
+        self.assertEqual(len(linked), 1)
+        self.assertNotIn("1", calls)
+        self.assertEqual(set(calls), {"2"})
 
     async def test_no_match_on_other_card_or_old_transfer(self) -> None:
         from datetime import datetime, timezone
