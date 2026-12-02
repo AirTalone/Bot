@@ -24,11 +24,17 @@ from exchange.models import Order, Requisites
 from exchange.services import OrderError, OrderService
 from exchange.staff_panel import (
     StaffPanel,
+    display_name,
     is_group_callback,
     send_receipt,
     start_staff_input,
 )
-from exchange.states import SupportAssignRequisites, SupportNote, SupportSetRate
+from exchange.states import (
+    SupportAssignRequisites,
+    SupportNote,
+    SupportSetAmount,
+    SupportSetRate,
+)
 from exchange.statuses import SUPPORT_QUEUES
 
 logger = logging.getLogger(__name__)
@@ -239,6 +245,95 @@ async def support_rate_finish(
         bot, order,
         "💱 <b>Оператор назвал курс по вашей заявке</b>\n\n" if was_pending
         else "📈 <b>Курс по заявке обновлён</b>\n\n",
+    )
+
+
+def _parse_rub(text: str) -> float | None:
+    cleaned = (text or "").strip().replace(" ", "").replace("\u00a0", "").replace("₽", "")
+    cleaned = cleaned.replace(",", ".")
+    try:
+        value = float(cleaned)
+    except ValueError:
+        return None
+    return value if value > 0 else None
+
+
+@router.callback_query(F.data.startswith("support:amount:"))
+async def support_amount_start(
+    callback: CallbackQuery,
+    state: FSMContext,
+    settings: Settings,
+    db: Database,
+    panel: StaffPanel,
+    bot: Bot,
+) -> None:
+    order = await _load_for_action(callback, settings, db, panel)
+    if order is None:
+        return
+    await start_staff_input(
+        callback,
+        state,
+        bot,
+        new_state=SupportSetAmount.waiting,
+        data={"amount_order_id": order.id},
+        text=_order_head(order, "💰", f" · сейчас {fmt_rub(order.amount_rub)} ₽ · курс {order.rate:.2f}")
+        + "\nВведите новую сумму в рублях, например <code>34000</code>\n"
+        "Бот пересчитает USDT, курс (ступени скидки) и доход, клиенту придёт новая карточка.",
+    )
+
+
+@router.message(SupportSetAmount.waiting)
+async def support_amount_finish(
+    message: Message,
+    state: FSMContext,
+    settings: Settings,
+    orders: OrderService,
+    db: Database,
+    bot: Bot,
+    panel: StaffPanel,
+) -> None:
+    if message.from_user is None or not _require_support(settings, message.from_user.id):
+        await state.clear()
+        return
+    amount = _parse_rub(message.text or "")
+    if amount is None:
+        await message.answer("Нужна сумма числом, например 34000")
+        return
+    data = await state.get_data()
+    order = await db.get_order_by_id(int(data["amount_order_id"]))
+    if order is None:
+        await state.clear()
+        await message.answer("Заявка исчезла.")
+        return
+    try:
+        order, before = await orders.change_amount(
+            order, amount_rub=amount, support_tg_id=message.from_user.id
+        )
+    except OrderError as exc:
+        await message.answer(f"⚠️ {exc}")
+        return
+    await state.clear()
+    who = escape(display_name(message.from_user))
+    rate_part = (
+        f" · курс {before['rate']:.2f} → <b>{order.rate:.2f}</b>"
+        if abs(before["rate"] - order.rate) >= 0.005 else ""
+    )
+    event = (
+        f"💰 <b>{order.public_id}</b>: сумму изменил {who}\n"
+        f"{fmt_rub(before['amount_rub'])} → <b>{fmt_rub(order.amount_rub)} ₽</b>{rate_part}\n"
+        f"к получению {before['payout_usdt']:g} → <b>{order.payout_exact} USDT</b>"
+    )
+    if message.chat.type != "private":
+        await message.answer(event, parse_mode="HTML")
+        await panel.clients.log_event(order.client_tg_id, event)
+        await panel.sync(order, bump=True)
+    else:
+        await _done(message, panel, order, event)
+        await panel.order_event(order, event)
+    await _notify_client(
+        bot, order,
+        f"💰 <b>Сумма заявки изменена</b>: {fmt_rub(before['amount_rub'])} → "
+        f"<b>{fmt_rub(order.amount_rub)} ₽</b>\n\n",
     )
 
 

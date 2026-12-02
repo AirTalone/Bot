@@ -26,6 +26,10 @@ class SupportSetRate(StatesGroup):
     waiting = State()
 
 
+class SupportSetAmount(StatesGroup):
+    waiting = State()
+
+
 class SupportNote(StatesGroup):
     waiting = State()
 

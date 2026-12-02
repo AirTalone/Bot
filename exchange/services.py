@@ -14,6 +14,7 @@ from exchange.db import Database
 from exchange.models import Order, Requisites, iso, utcnow
 from exchange.rates import RateService
 from exchange.rates.pricing import (
+    amount_discount_rub,
     compute_client_quote,
     reevaluate_margin,
     round_usdt_amount,
@@ -29,6 +30,13 @@ from exchange.statuses import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+# Сумму не меняем после подтверждения оплаты (выплата / закрыта)
+AMOUNT_LOCKED = frozenset({
+    OrderStatus.AWAITING_PAYOUT, OrderStatus.COMPLETED,
+    OrderStatus.CANCELLED, OrderStatus.EXPIRED,
+})
 
 
 class OrderError(Exception):
@@ -210,6 +218,65 @@ class OrderService:
             amount_usdt=amount_usdt,
             extra=extra,
         )
+
+    @_notifies
+    async def change_amount(
+        self, order: Order, *, amount_rub: float, support_tg_id: int
+    ) -> tuple[Order, dict]:
+        """
+        Саппорт меняет сумму заявки (клиент оплатил другую сумму, заявка CC на другую
+        сумму и т.п.) — до выплаты. Пересчёт:
+          курс — переход в другую ступень скидки (30 000 / 40 000) меняет курс на разницу
+                 скидок; курс, поставленный вручную, не трогаем;
+          USDT по курсу, к получению (минус комиссия сети), доход.
+        Возвращает (заявка, что было — для записи в теме и уведомления).
+        """
+        if order.status in AMOUNT_LOCKED:
+            raise OrderError("Сумму можно менять только до выплаты USDT")
+        amount_rub = round(float(amount_rub), 2)
+        if amount_rub < self.settings.min_amount_rub:
+            raise OrderError(f"Минимальная сумма — {fmt_rub(self.settings.min_amount_rub)} ₽")
+        if amount_rub > self.settings.max_amount_rub:
+            raise OrderError(f"Максимальная сумма — {fmt_rub(self.settings.max_amount_rub)} ₽")
+        if abs(amount_rub - order.amount_rub) < 0.005:
+            raise OrderError("Сумма та же")
+        extra = dict(order.extra or {})
+        s = self.settings
+        old_discount = float(extra.get("amount_discount_rub") or 0)
+        new_discount = amount_discount_rub(
+            amount_rub, tier_30k=s.amount_tier_30k, tier_40k=s.amount_tier_40k,
+            discount_30k=s.amount_discount_30k, discount_40k=s.amount_discount_40k,
+        )
+        rate = order.rate
+        if not extra.get("rate_set_by"):
+            # Курс из системы: та же база, другая скидка за сумму
+            rate = round(order.rate + old_discount - new_discount, 2)
+        before = {
+            "amount_rub": order.amount_rub, "rate": order.rate,
+            "amount_usdt": order.amount_usdt, "payout_usdt": order.payout_usdt,
+        }
+        amount_usdt = round_usdt_amount(amount_rub / rate)
+        cost = extra.get("effective_cost")
+        try:
+            cost_f = float(cost) if cost else None
+        except (TypeError, ValueError):
+            cost_f = None
+        if cost_f:
+            extra["margin_percent"] = round((rate / cost_f - 1) * 100, 4)
+            floor = extra.get("rate_floor")
+            if floor:
+                extra["margin_ok"] = rate >= float(floor) - 1e-9
+            elif extra.get("min_margin_percent") is not None:
+                extra["margin_ok"] = extra["margin_percent"] >= float(extra["min_margin_percent"])
+        extra["amount_discount_rub"] = new_discount
+        history = list(extra.get("amount_changes") or [])
+        history.append({"from": order.amount_rub, "to": amount_rub, "by": support_tg_id,
+                        "at": iso(utcnow())})
+        extra["amount_changes"] = history[-10:]
+        order = await self.db.update_fields(
+            order.id, amount_rub=amount_rub, rate=rate, amount_usdt=amount_usdt, extra=extra,
+        )
+        return order, before
 
     @_notifies
     async def set_usdt_address(self, order: Order, *, usdt_address: str) -> Order:

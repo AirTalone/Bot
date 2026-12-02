@@ -1835,6 +1835,23 @@ class TopicInputIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self._sent(10)[-1].text.startswith("💬 <b>Поддержка</b>"))  # снова переписка
         self.assertEqual((await self.db.get_order_by_id(order.id)).rate, order.rate)
 
+    async def test_change_amount_in_topic(self) -> None:
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        await self._feed(2, data=f"support:amount:{order.id}")
+        prompt = self._sent(self.GROUP)[-1]
+        self.assertEqual(prompt.message_thread_id, self.THREAD)
+        self.assertIn("Введите новую сумму", prompt.text)
+        await self._feed(2, text="35 000")
+        order = await self.db.get_order_by_id(order.id)
+        self.assertEqual(order.amount_rub, 35000)
+        event = [m.text for m in self._sent(self.GROUP) if "сумму изменил" in (m.text or "")][-1]
+        self.assertIn("25 000 → <b>35 000 ₽</b>", event)
+        self.assertIn("Сумма заявки изменена", self._sent(10)[-1].text)
+        # Сообщение в теме — это ответ боту, клиенту «35 000» не уходит
+        self.assertFalse(any((m.text or "").startswith("💬 <b>Поддержка</b>\n35") for m in self._sent(10)))
+
     async def test_wallet_in_topic_no_duplicate_card(self) -> None:
         from aiogram.methods import DeleteMessage
 
@@ -3746,6 +3763,57 @@ class MarketRateTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(rates.cc.store.data["avg_edge_percent"], 1.5)
         finally:
             tmp.cleanup()
+
+class ChangeAmountTests(unittest.IsolatedAsyncioTestCase):
+    """Саппорт меняет сумму заявки: пересчёт курса (ступени скидки), USDT, дохода."""
+
+    async def asyncSetUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        db_path = Path(self.tmp.name) / "t.db"
+        self.db = Database(db_path)
+        await self.db.connect()
+        self.orders = OrderService(
+            db=self.db, settings=_settings(database_path=db_path), receipt_checker=MockReceiptChecker()
+        )
+
+    async def asyncTearDown(self) -> None:
+        await self.db.close()
+        self.tmp.cleanup()
+
+    async def test_recalculation(self) -> None:
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        base_rate = order.rate  # до 30 000 — без скидки
+        # Перешли ступень 30 000 → скидка 0.2 ₽
+        order, before = await self.orders.change_amount(order, amount_rub=35000, support_tg_id=2)
+        self.assertEqual(before["amount_rub"], 25000)
+        self.assertEqual(order.amount_rub, 35000)
+        self.assertAlmostEqual(order.rate, round(base_rate - 0.2, 2), places=2)
+        self.assertAlmostEqual(order.amount_usdt, round(35000 / order.rate, 2), places=1)
+        self.assertAlmostEqual(order.payout_usdt, order.amount_usdt - 1, places=4)  # комиссия сети
+        self.assertEqual(order.extra["amount_discount_rub"], 0.2)
+        # Обратно ниже 30 000 — курс возвращается
+        order, _ = await self.orders.change_amount(order, amount_rub=20000, support_tg_id=2)
+        self.assertAlmostEqual(order.rate, base_rate, places=2)
+        self.assertEqual([c["to"] for c in order.extra["amount_changes"]], [35000, 20000])
+
+    async def test_manual_rate_kept_and_limits(self) -> None:
+        order = await self.orders.create_order(
+            client_tg_id=10, client_username="c", amount_rub=25000, usdt_address="",
+        )
+        order = await self.orders.set_client_rate(order, rate=88.0, support_tg_id=2)
+        order, _ = await self.orders.change_amount(order, amount_rub=45000, support_tg_id=2)
+        self.assertEqual(order.rate, 88.0)  # курс ставили вручную — не трогаем
+        self.assertAlmostEqual(order.amount_usdt, round(45000 / 88.0, 2), places=1)
+        with self.assertRaises(OrderError):
+            await self.orders.change_amount(order, amount_rub=100, support_tg_id=2)  # ниже минимума
+        with self.assertRaises(OrderError):
+            await self.orders.change_amount(order, amount_rub=45000, support_tg_id=2)  # та же
+        await self.db.update_fields(order.id, status=OrderStatus.AWAITING_PAYOUT)
+        order = await self.db.get_order_by_id(order.id)
+        with self.assertRaises(OrderError):
+            await self.orders.change_amount(order, amount_rub=30000, support_tg_id=2)
 
 if __name__ == "__main__":
     unittest.main()

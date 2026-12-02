@@ -367,6 +367,9 @@ def staff_order_kb(
     pair = []
     if order.status in RATE_EDITABLE:
         pair.append(_btn("📈 Изменить курс", f"support:rate:{oid}"))
+        pair.append(_btn("💰 Изменить сумму", f"support:amount:{oid}"))
+        rows.append(pair)
+        pair = []
     pair.append(_btn("👛 Кошелёк USDT", f"wallet:set:{oid}"))
     rows.append(pair)
 
